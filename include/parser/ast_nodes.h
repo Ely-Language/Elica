@@ -15,9 +15,19 @@
 
 namespace Elica::Parsing {
 
+struct Origin {
+    std::string file;
+    uint32_t    line = 0;
+    uint32_t    col  = 0;
+};
+
 struct Expr;
 struct Stmt;
 struct Decl;
+
+using ExprPtr = std::shared_ptr<Expr>;
+using StmtPtr = std::shared_ptr<Stmt>;
+using DeclPtr = std::shared_ptr<Decl>;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -57,9 +67,9 @@ struct Expr {
         CALL, INDEX, MEMBER, INC_DEC, NEW_EXPR, SIZEOF, NATIVE,
         RAW,                                    // resilient fallback (C/C++)
         INTERP,                                 // f"...{expr}..." string interpolation
-        DICT,                                   // {key: value, ...} — JSON-style
-        ARRAY,
-        INTERP_STR                                 // {v1, v2, ...} — pairless collection
+        DICT_LIT,                                   // {key: value, ...} — JSON-style
+        ARRAY_LIT,
+        INTERP_STR
     } kind;
 
     // literals / identifiers
@@ -70,10 +80,14 @@ struct Expr {
     // structure
     std::string op;
     std::shared_ptr<Expr> lhs, rhs, cond, thenBranch, elseBranch;
-    std::shared_ptr<Expr> target, value;      // assign: target op= value
+    std::shared_ptr<Expr> target, value; // assign: target op= value
     std::shared_ptr<Expr> callee, base, index;
-    std::vector<std::shared_ptr<Expr>> args;  // call args / new-args
-    std::vector<std::string> members;          // member path (a.b.c)
+    std::vector<std::shared_ptr<Expr>> args; // call args / new-args
+    std::vector<std::string> members; // member path (a.b.c)
+
+    // collections
+    std::vector<std::pair<ExprPtr, ExprPtr>> dictItems;
+    std::vector<ExprPtr> arrayItems;
 
     bool isPrefix = true;                      // ++/-- prefix or postfix
     bool isArrow  = false;                     // a->b vs a.b
@@ -84,12 +98,11 @@ struct Expr {
     bool newBrackets = false;                  // `new int[10]`
     std::shared_ptr<Expr> arraySize;           // `new int[N]`
 
-    // interpolation parts (INTERP): alternating string chunks and {expr} nodes
-    std::vector<std::shared_ptr<Expr>> parts;
     // dict pairs (DICT): {key: value}
     std::vector<std::pair<std::shared_ptr<Expr>, std::shared_ptr<Expr>>> pairs;
 
     ::Elica::Core::Position pos;
+    ::Elica::Parsing::Origin origin;
 
     static std::shared_ptr<Expr> make(Expr::Kind k, std::string txt,
                                       ::Elica::Core::Position p) {
@@ -110,6 +123,7 @@ struct Stmt {
         DO, SWITCH, GOTO, LABEL, RAW
     } kind;
     ::Elica::Core::Position pos;
+    ::Elica::Parsing::Origin origin;
 
     // block
     std::vector<std::shared_ptr<Stmt>> body;
@@ -144,7 +158,11 @@ struct Decl {
         USING, INCLUDE, TEMPLATE, EXTERN_BLOCK, ALIAS
     } kind;
     ::Elica::Core::Position pos;
+    ::Elica::Parsing::Origin origin;
     std::string name;
+
+    // variable
+    ExprPtr initExpr;
 
     // function
     TypeRef ret;
@@ -183,11 +201,7 @@ struct Decl {
 struct Program {
     std::string fileName;
     std::vector<std::shared_ptr<Decl>> decls;
-    std::vector<std::string> includes;    // resolved #include/using info
+    std::vector<std::string> includes;
 };
-
-using ExprPtr = std::shared_ptr<Expr>;
-using StmtPtr = std::shared_ptr<Stmt>;
-using DeclPtr = std::shared_ptr<Decl>;
 
 } // namespace Elica::Parsing

@@ -134,18 +134,6 @@ void addSharedExpressionRules(Grammar &g) {
     g.addRule("brace_items", {});
     g.addRule("brace_item", {"expr"});
     g.addRule("brace_item", {"brace_init"});
-    // P1.6 JSON-style dict {k: v} / array {v1, v2}
-    g.addRule("dict_init", {"{", "dict_items", "}"});
-    g.addRule("dict_items", {"dict_items", ",", "dict_item"});
-    g.addRule("dict_items", {"dict_item"});
-    g.addRule("dict_items", {});
-    g.addRule("dict_item", {"expr", ":", "expr"});
-    g.addRule("primary", {"dict_init"});
-    g.addRule("primary", {"array_init"});
-    g.addRule("array_init", {"{", "array_items", "}"});
-    g.addRule("array_items", {"array_items", ",", "expr"});
-    g.addRule("array_items", {"expr"});
-    g.addRule("array_items", {});
 }
 
 void addSharedStatementRules(Grammar &g) {
@@ -313,6 +301,20 @@ void addSharedStatementRules(Grammar &g) {
     g.addRule("type_word", {".", "id_path"});
 
     g.addRule("primary", {".", "id_path"});
+
+    g.addRule("primary", {"dict_init"});
+    g.addRule("primary", {"array_init"});
+
+    g.addRule("dict_init",  {"{", "dict_items", "}"});
+    g.addRule("dict_items", {"dict_items", ",", "dict_item"});
+    g.addRule("dict_items", {"dict_item"});
+    g.addRule("dict_items", {});
+    g.addRule("dict_item",  {"expr", ":", "expr"});
+
+    g.addRule("array_init",  {"[", "array_items", "]"});
+    g.addRule("array_items", {"array_items", ",", "expr"});
+    g.addRule("array_items", {"expr"});
+    g.addRule("array_items", {});
 
     g.start = "ely_program";
     g.addRule("ely_program", {"ely_top_list"});

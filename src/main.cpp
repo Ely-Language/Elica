@@ -128,6 +128,9 @@ int dev(string &pathToFile) {
         return 1;
     }
 
+    fs::path cacheFile = project->getRootDir() / "elica" / "cache" / "native_index.json";
+    project->getExternalIndex().loadCache(cacheFile);
+
     const auto &elyFiles = project->getElySourceFiles();
     cout << "Reachable Ely files: " << elyFiles.size() << "\n";
     for (const auto &f : elyFiles) {
@@ -206,9 +209,9 @@ int dev(string &pathToFile) {
         cout << "\n";
 
         // Collapse cCode/cppCode blocks into leaf nodes, then parse.
-        std::vector<std::string> blockLangs;
-        auto clean = Elica::Parsing::collapseNativeBlocks(tokens, blockLangs);
-        auto tree = Elica::Parsing::parseTokens(clean, Elica::Lexer::LexerLanguage::ELY);
+        vector<std::string> blockLangs;
+        vector<Elica::Lexer::Token> clean = Elica::Parsing::collapseNativeBlocks(tokens, blockLangs);
+        shared_ptr<Elica::Parsing::Earley::ParseNode> tree = Elica::Parsing::parseTokens(clean, Elica::Lexer::LexerLanguage::ELY);
         if (tree) {
             auto prog = Elica::Parsing::buildProgram(*tree, clean, rel.string());
             elyPrograms.push_back(prog);
@@ -235,13 +238,13 @@ int dev(string &pathToFile) {
 
         // Pull preprocessor directives out, then parse the rest.
         std::vector<std::string> directives;
-        auto clean = Elica::Parsing::extractDirectives(tokens, directives);
+        vector<Elica::Lexer::Token> clean = Elica::Parsing::extractDirectives(tokens, directives);
         if (!directives.empty()) {
             cout << "  directives:\n";
             for (const auto &d : directives) cout << "    " << d << "\n";
             cout << "\n";
         }
-        auto tree = Elica::Parsing::parseTokens(clean, lang);
+        shared_ptr<Elica::Parsing::Earley::ParseNode> tree = Elica::Parsing::parseTokens(clean, lang);
         if (tree) {
             auto prog = Elica::Parsing::buildProgram(*tree, clean, rel.string());
             nativePrograms.push_back(prog);
@@ -260,6 +263,20 @@ int dev(string &pathToFile) {
     for (const auto &file : project->getNativeHeaderFiles()) {
         lexNative(file, Elica::Lexer::LexerLanguage::CPP);
     }
+
+    for (const auto &p : elyPrograms)    project->getElyIndex().addProgram(*p);
+    for (const auto &p : nativePrograms) project->getElyIndex().addProgram(*p);
+
+    // ---- Project-level: merge top-level inits into one __ely_init() ----
+    if (!elyPrograms.empty()) {
+        std::shared_ptr<Elica::Parsing::Program> entryProg = nullptr;
+        const std::string entryFileName = config.entry.filename().string();
+        for (auto &p : elyPrograms) {
+            if (p && p->fileName == entryFileName) { entryProg = p; break; }
+        }
+        Elica::Parsing::buildProjectInit(elyPrograms, entryProg);
+    }
+
 
     // Phase 3.5: semantic analysis with the full picture — Ely AND native
     // declarations share one code space (direct C++ calls, no extern).

@@ -57,7 +57,7 @@ struct ClassInfo {
     void rebuild() {
         byName.clear();
         for (const auto &f : funcs) byName[f.name] = &f;
-        for (const auto &v : vars)  byName[v.name] = &v;
+        for (const auto &v : vars) byName[v.name] = &v;
     }
 };
 

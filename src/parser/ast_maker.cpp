@@ -93,16 +93,14 @@ std::string collectTemplateArgs(const ParseNode &n, const Ctx &ctx) {
 // Types
 // ---------------------------------------------------------------------------
 
-std::string idPathText(const ParseNode &n, const Ctx &ctx) {
+std::string idPathText(const ParseNode &n, const Ctx &ctx, bool dotAsScope = false) {
     if (n.children.empty()) return leafText(n, ctx);
-    if (n.children.size() == 1) return idPathText(*n.children[0], ctx);
-    if (n.children.size() < 3) {
-        std::string s = idPathText(*n.children[0], ctx);
-        return s;
-    }
-    // [id_path, ('.'|'::'), id]
-    std::string lhs = idPathText(*n.children[0], ctx);
+    if (n.children.size() == 1) return idPathText(*n.children[0], ctx, dotAsScope);
+    if (n.children.size() < 3) return idPathText(*n.children[0], ctx, dotAsScope);
+
+    std::string lhs = idPathText(*n.children[0], ctx, dotAsScope);
     std::string sep = n.children[1]->symbol;
+    if (dotAsScope && sep == ".") sep = "::";
     return lhs + sep + leafText(*n.children[2], ctx);
 }
 
@@ -112,19 +110,19 @@ void collectTypeWord(TypeRef &t, const ParseNode &n, const Ctx &ctx) {
     
     if (s0 == ".") {
         t.words.push_back(".");
-        if (n.children.size() > 1) t.words.push_back(idPathText(*n.children[1], ctx));
+        if (n.children.size() > 1) t.words.push_back(idPathText(*n.children[1], ctx, true));
     } else if (s0 == "::") {
         t.words.push_back("::");
-        if (n.children.size() > 1) t.words.push_back(idPathText(*n.children[1], ctx));
+        if (n.children.size() > 1) t.words.push_back(idPathText(*n.children[1], ctx, true));
     } else if (s0 == "type_kw") {
         t.words.push_back(terminalLeafText(*n.children[0], ctx));
     } else if (s0 == "id_path") {
         if (n.children.size() >= 4 && n.children[1]->symbol == "<") {
-            std::string path = idPathText(*n.children[0], ctx);
+            std::string path = idPathText(*n.children[0], ctx, true);
             std::string args = collectTemplateArgs(*n.children[2], ctx);
             t.words.push_back(path + "<" + args + ">");
         } else {
-            t.words.push_back(idPathText(*n.children[0], ctx));
+            t.words.push_back(idPathText(*n.children[0], ctx, true));
         }
     } else if (s0 == "const") {
         t.isConst = true;
@@ -132,7 +130,7 @@ void collectTypeWord(TypeRef &t, const ParseNode &n, const Ctx &ctx) {
         t.words.push_back("volatile");
     } else if (s0 == "struct" || s0 == "enum" || s0 == "class" || s0 == "typename") {
         t.words.push_back(s0);
-        t.words.push_back(idPathText(*n.children[1], ctx));
+        t.words.push_back(idPathText(*n.children[1], ctx, true));
     } else {
         t.words.push_back(leafText(*n.children[0], ctx));
     }
@@ -165,6 +163,9 @@ TypeRef toType(const ParseNode &n, const Ctx &ctx) {
 std::vector<ExprPtr> interpParts(const std::string &raw, Lex::LexerLanguage lang);
 ExprPtr toExpr(const ParseNode &n, const Ctx &ctx);
 
+ExprPtr toDictInit(const ParseNode &n, const Ctx &ctx);
+ExprPtr toArrayInit(const ParseNode &n, const Ctx &ctx);
+
 ExprPtr makeLeaf(Expr::Kind k, const ParseNode &n, const Ctx &ctx) {
     auto e = Expr::make(k, leafText(n, ctx), ::Elica::Core::Position());
     return e;
@@ -187,6 +188,8 @@ std::vector<ExprPtr> toArgs(const ParseNode &n, const Ctx &ctx) {
 
 ExprPtr toExpr(const ParseNode &n, const Ctx &ctx) {
     const std::string &s = n.symbol;
+    if (s == "dict_init") return toDictInit(n, ctx);
+    if (s == "array_init") return toArrayInit(n, ctx);
 
     // ------- terminal leaves -------------------------------------------------
     if (n.children.empty()) {
@@ -415,6 +418,53 @@ ExprPtr toExpr(const ParseNode &n, const Ctx &ctx) {
     return makeLeaf(Expr::IDENT, n, ctx);
 }
 
+ExprPtr toDictInit(const ParseNode &n, const Ctx &ctx) {
+    auto e = Expr::make(Expr::DICT_LIT, "{}", ::Elica::Core::Position());
+    if (n.children.size() < 2) return e;
+    const ParseNode &items = *n.children[1];
+    auto walk = [&](auto &&self, const ParseNode &node) -> void {
+        if (node.children.empty()) return;
+        if (node.children.size() == 3) {
+            self(self, *node.children[0]);
+            const ParseNode &di = *node.children[2];
+            e->dictItems.emplace_back(
+                toExpr(*ctx.expect(di, 0), ctx),
+                toExpr(*ctx.expect(di, 2), ctx));
+            return;
+        }
+        if (node.symbol == "dict_item") {
+            e->dictItems.emplace_back(
+                toExpr(*ctx.expect(node, 0), ctx),
+                toExpr(*ctx.expect(node, 2), ctx));
+            return;
+        }
+        self(self, *node.children[0]);
+    };
+    walk(walk, items);
+    return e;
+}
+
+ExprPtr toArrayInit(const ParseNode &n, const Ctx &ctx) {
+    auto e = Expr::make(Expr::ARRAY_LIT, "[]", ::Elica::Core::Position());
+    if (n.children.size() < 2) return e;
+    const ParseNode &items = *n.children[1];
+    auto walk = [&](auto &&self, const ParseNode &node) -> void {
+        if (node.children.empty()) return;
+        if (node.children.size() == 3) {
+            self(self, *node.children[0]);
+            e->arrayItems.push_back(toExpr(*node.children[2], ctx));
+            return;
+        }
+        if (node.children.size() == 1) {
+            e->arrayItems.push_back(toExpr(*node.children[0], ctx));
+            return;
+        }
+        self(self, *node.children[0]);
+    };
+    walk(walk, items);
+    return e;
+}
+
 // ---------------------------------------------------------------------------
 // Statements
 // ---------------------------------------------------------------------------
@@ -487,6 +537,109 @@ std::vector<Declarator> parseVarDecl(const ParseNode &n, const Ctx &ctx) {
     return out;
 }
 
+bool isTypeOf(const TypeRef &t, const std::string &base) {
+    if (t.words.empty()) return false;
+    const std::string &w = t.words[0];
+    if (w == base) return true;
+    return w.size() > base.size() + 1
+        && w.compare(0, base.size(), base) == 0
+        && w[base.size()] == '<';
+}
+
+TypeRef resolveDefault(TypeRef t, const std::string &base) {
+    if (!t.words.empty() && t.words[0] == base)
+        t.words[0] = base + "<any>";
+    return t;
+}
+
+TypeRef extractTemplateArg(const TypeRef &t, const std::string &base) {
+    if (t.words.empty()) return {};
+    const std::string &w = t.words[0];
+    if (w.size() <= base.size() + 2) return {};
+    if (w.compare(0, base.size(), base) != 0) return {};
+    if (w[base.size()] != '<') return {};
+    if (w.back() != '>') return {};
+    TypeRef r;
+    r.words.push_back(w.substr(base.size() + 1, w.size() - base.size() - 2));
+    return r;
+}
+
+void emitAssignExpand(
+    std::vector<StmtPtr> &out,
+    ExprPtr target,
+    ExprPtr value,
+    const TypeRef &declaredType)
+{
+    auto makeAssign = [&](ExprPtr t, ExprPtr v) {
+        auto a = Expr::make(Expr::ASSIGN, "=", ::Elica::Core::Position());
+        a->target = t;
+        a->value = v;
+        auto s = std::make_shared<Stmt>();
+        s->kind = Stmt::EXPR_STMT;
+        s->expr = a;
+        out.push_back(s);
+    };
+
+    TypeRef eff = declaredType;
+    if (eff.words.empty() || eff.words[0] == "any") {
+        if (value && value->kind == Expr::DICT_LIT)  eff.words = {"dict<any>"};
+        else if (value && value->kind == Expr::ARRAY_LIT) eff.words = {"arr<any>"};
+    }
+
+    // ---- dict ----
+    if (value && value->kind == Expr::DICT_LIT && isTypeOf(eff, "dict")) {
+        TypeRef t = resolveDefault(eff, "dict");
+        auto ne = Expr::make(Expr::NEW_EXPR, "new", ::Elica::Core::Position());
+        ne->newType = t;
+        makeAssign(target, ne);
+
+        TypeRef elem = extractTemplateArg(t, "dict");
+        if (elem.words.empty()) elem.words.push_back("any");
+
+        for (auto &[k, v] : value->dictItems) {
+            auto member = Expr::make(Expr::MEMBER, ".", ::Elica::Core::Position());
+            member->base = target;
+            member->members.push_back(k ? k->text : "");
+            emitAssignExpand(out, member, v, elem);
+        }
+        return;
+    }
+
+    // ---- arr ----
+    if (value && value->kind == Expr::ARRAY_LIT && isTypeOf(eff, "arr")) {
+        TypeRef t = resolveDefault(eff, "arr");
+        auto ne = Expr::make(Expr::NEW_EXPR, "new", ::Elica::Core::Position());
+        ne->newType = t;
+        makeAssign(target, ne);
+
+        TypeRef elem = extractTemplateArg(t, "arr");
+        if (elem.words.empty()) elem.words.push_back("any");
+
+        for (size_t i = 0; i < value->arrayItems.size(); ++i) {
+            auto idxLit = Expr::make(Expr::INT_LIT, std::to_string(i),
+                                    ::Elica::Core::Position());
+            auto index = Expr::make(Expr::INDEX, "[]", ::Elica::Core::Position());
+            index->base  = target;
+            index->index = idxLit;
+            emitAssignExpand(out, index, value->arrayItems[i], elem);
+        }
+        return;
+    }
+
+    makeAssign(target, value);
+}
+
+std::vector<StmtPtr> lowerTopInit(
+    const std::string &name,
+    const TypeRef &type,
+    const ExprPtr &init)
+{
+    std::vector<StmtPtr> out;
+    auto target = Expr::make(Expr::IDENT, name, ::Elica::Core::Position());
+    emitAssignExpand(out, target, init, type);
+    return out;
+}
+
 std::vector<StmtPtr> toStmts(const ParseNode &n, const Ctx &ctx) {
     const std::string &s = n.symbol;
     if (s == "stmt") return toStmts(*ctx.expect(n, 0), ctx);
@@ -514,7 +667,87 @@ std::vector<StmtPtr> toStmts(const ParseNode &n, const Ctx &ctx) {
     }
     if (s == "var_decl") {
         std::vector<StmtPtr> out;
+
+        auto isTypeOf = [](const TypeRef &t, const std::string &base) {
+            if (t.words.empty()) return false;
+            const std::string &w = t.words[0];
+            if (w == base) return true;
+            return w.size() > base.size() + 1
+                && w.compare(0, base.size(), base) == 0
+                && w[base.size()] == '<';
+        };
+        auto resolveDefault = [](TypeRef t, const std::string &base) {
+            if (!t.words.empty() && t.words[0] == base)
+                t.words[0] = base + "<any>";
+            return t;
+        };
+
         for (auto &d : parseVarDecl(n, ctx)) {
+            const bool plainPtr = (d.type.pointerDepth == 0 && !d.type.isReference);
+
+            // ---- dict md = {"k": v, ...}  →  dict<any> md = new dict<any>(); md.k = v; ...
+            if (plainPtr && d.init && d.init->kind == Expr::DICT_LIT
+                && isTypeOf(d.type, "dict")) {
+                TypeRef t = resolveDefault(d.type, "dict");
+
+                auto declStmt = makeStmt(Stmt::VAR_DECL, n);
+                declStmt->type = t;
+                declStmt->name = d.name;
+                auto newExpr = Expr::make(Expr::NEW_EXPR, "new", ::Elica::Core::Position());
+                newExpr->newType = t;
+                declStmt->initExpr = newExpr;
+                out.push_back(declStmt);
+
+                for (auto &[key, value] : d.init->dictItems) {
+                    const std::string keyStr = key ? key->text : "";
+
+                    auto member = Expr::make(Expr::MEMBER, ".", ::Elica::Core::Position());
+                    member->base = Expr::make(Expr::IDENT, d.name, ::Elica::Core::Position());
+                    member->members.push_back(keyStr);
+
+                    auto assign = Expr::make(Expr::ASSIGN, "=", ::Elica::Core::Position());
+                    assign->target = member;
+                    assign->value  = value;
+
+                    auto stmt = makeStmt(Stmt::EXPR_STMT, n);
+                    stmt->expr = assign;
+                    out.push_back(stmt);
+                }
+                continue;
+            }
+
+            // ---- arr x = [a, b]  →  arr<any> x = new arr<any>(); x[0] = a; x[1] = b;
+            if (plainPtr && d.init && d.init->kind == Expr::ARRAY_LIT
+                && isTypeOf(d.type, "arr")) {
+                TypeRef t = resolveDefault(d.type, "arr");
+
+                auto declStmt = makeStmt(Stmt::VAR_DECL, n);
+                declStmt->type = t;
+                declStmt->name = d.name;
+                auto newExpr = Expr::make(Expr::NEW_EXPR, "new", ::Elica::Core::Position());
+                newExpr->newType = t;
+                declStmt->initExpr = newExpr;
+                out.push_back(declStmt);
+
+                for (size_t i = 0; i < d.init->arrayItems.size(); ++i) {
+                    auto idxLit = Expr::make(Expr::INT_LIT, std::to_string(i),
+                                            ::Elica::Core::Position());
+                    auto index = Expr::make(Expr::INDEX, "[]", ::Elica::Core::Position());
+                    index->base  = Expr::make(Expr::IDENT, d.name, ::Elica::Core::Position());
+                    index->index = idxLit;
+
+                    auto assign = Expr::make(Expr::ASSIGN, "=", ::Elica::Core::Position());
+                    assign->target = index;
+                    assign->value  = d.init->arrayItems[i];
+
+                    auto stmt = makeStmt(Stmt::EXPR_STMT, n);
+                    stmt->expr = assign;
+                    out.push_back(stmt);
+                }
+                continue;
+            }
+
+            // ---- обычное объявление
             auto st = makeStmt(Stmt::VAR_DECL, n);
             st->type = d.type;
             st->name = d.name;
@@ -792,6 +1025,7 @@ std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx) {
             d->kind = Decl::VARIABLE;
             d->name = dl.name;
             d->ret = dl.type;
+            d->initExpr = dl.init;
             d->pos = ::Elica::Core::Position();
             if (dl.hasArr) d->ret.words.push_back("[]");
             d->modifiers.push_back("var");
@@ -1263,6 +1497,48 @@ std::vector<Lex::Token> extractDirectives(
     return out;
 }
 
+std::vector<Lex::Token> stripEof(const std::vector<Lex::Token> &tokens) {
+    std::vector<Lex::Token> out;
+    out.reserve(tokens.size());
+    for (const auto &t : tokens) {
+        const bool isEof = std::holds_alternative<Lex::CommonToken>(t.type)
+            && std::get<Lex::CommonToken>(t.type) == Lex::CommonToken::END_OF_FILE;
+        if (isEof) continue;
+        out.push_back(t);
+    }
+    return out;
+}
+
+// ===========================================================================
+// Parse driver
+// ===========================================================================
+
+std::shared_ptr<Earley::ParseNode> parseTokens(
+    const std::vector<Lex::Token> &tokens,
+    Lex::LexerLanguage lang
+) {
+    std::vector<Lex::Token> input;
+    input.reserve(tokens.size());
+    for (const auto &t : tokens) {
+        const bool isEof = std::holds_alternative<Lex::CommonToken>(t.type)
+            && std::get<Lex::CommonToken>(t.type) == Lex::CommonToken::END_OF_FILE;
+        if (isEof) continue;
+        input.push_back(t);
+    }
+
+    Earley::Grammar g;
+    switch (lang) {
+        case Lex::LexerLanguage::ELY: g = buildElyGrammar(); break;
+        case Lex::LexerLanguage::C: g = buildCGrammar();   break;
+        default: g = buildCppGrammar(); break;
+    }
+
+    Earley::EarleyParser p;
+    auto tree = p.parse(input, g);
+    if (!tree) return nullptr;
+    return *tree;
+}
+
 // ===========================================================================
 // Parse driver / program building
 // ===========================================================================
@@ -1275,10 +1551,10 @@ ExprPtr parseElyInterpolated(const std::string &frag, Lex::LexerLanguage lang) {
     if (frag.empty()) return simple;
 
     Lex::Lexer lx(frag, lang);
-    auto toks = lx.tokenize();
+    auto tokens = lx.tokenize();
     std::vector<Lex::Token> input;
-    input.reserve(toks.size());
-    for (const auto &t : toks) {
+    input.reserve(tokens.size());
+    for (const auto &t : tokens) {
         bool isEof = std::holds_alternative<Lex::CommonToken>(t.type)
             && std::get<Lex::CommonToken>(t.type) == Lex::CommonToken::END_OF_FILE;
         if (isEof) break;
@@ -1290,9 +1566,10 @@ ExprPtr parseElyInterpolated(const std::string &frag, Lex::LexerLanguage lang) {
     Earley::Grammar g;
     switch (lang) {
         case Lex::LexerLanguage::ELY: g = buildElyGrammar(); break;
-        case Lex::LexerLanguage::C:   g = buildCGrammar();  break;
-        default:                      g = buildCppGrammar(); break;
+        case Lex::LexerLanguage::C: g = buildCGrammar(); break;
+        default: g = buildCppGrammar(); break;
     }
+
     g.start = "expr";
 
     Earley::EarleyParser p;
@@ -1338,6 +1615,58 @@ std::vector<ExprPtr> interpParts(const std::string &raw, Lex::LexerLanguage lang
 }
 } // namespace
 
+void buildProjectInit(
+    std::vector<std::shared_ptr<Program>> &elyPrograms,
+    const std::shared_ptr<Program> &entryProgram)
+{
+    std::vector<StmtPtr> initStmts;
+
+    for (auto &prog : elyPrograms) {
+        if (!prog) continue;
+        for (auto &d : prog->decls) {
+            if (d->kind != Decl::VARIABLE || !d->initExpr) continue;
+
+            const Expr &init = *d->initExpr;
+
+            const bool isCtorCall = (init.kind == Expr::CALL
+                                     && init.callee
+                                     && init.callee->kind == Expr::IDENT
+                                     && init.callee->text == d->name);
+            if (isCtorCall) continue;
+
+            if (d->ret.isConst) continue;
+
+            auto stmts = lowerTopInit(d->name, d->ret, d->initExpr);
+            initStmts.insert(initStmts.end(), stmts.begin(), stmts.end());
+            d->initExpr = nullptr;
+        }
+    }
+
+    // Choose target program for __ely_init().
+    std::shared_ptr<Program> target = entryProgram;
+    if (!target) {
+        for (auto &p : elyPrograms) {
+            if (p && !p->decls.empty()) { target = p; break; }
+        }
+    }
+    if (!target) {
+        for (auto &p : elyPrograms) { if (p) { target = p; break; } }
+    }
+    if (!target) return;
+
+    auto initFn = std::make_shared<Decl>();
+    initFn->kind = Decl::FUNCTION;
+    initFn->name = "__ely_init";
+    initFn->ret.words.push_back("void");
+    initFn->pos = ::Elica::Core::Position();
+    auto initBody = std::make_shared<Stmt>();
+    initBody->kind = Stmt::BLOCK;
+    initBody->body = std::move(initStmts);
+    initFn->body = initBody;
+
+    target->decls.insert(target->decls.begin(), initFn);
+}
+
 std::shared_ptr<Program> buildProgram(
     const Earley::ParseNode &tree,
     const std::vector<Lex::Token> &tokens,
@@ -1346,8 +1675,7 @@ std::shared_ptr<Program> buildProgram(
     auto prog = std::make_shared<Program>();
     prog->fileName = fileName;
     if (tree.children.empty()) return prog;
-    const ParseNode &list = *tree.children[0];   // *_top_list
-    // top list reachable via children[0] (single) - handle recursion
+    const ParseNode &list = *tree.children[0];
     std::vector<const ParseNode*> topNodes;
     auto collect = [&](auto &&self, const ParseNode &node) -> void {
         if (node.children.size() >= 2) {
@@ -1365,7 +1693,6 @@ std::shared_ptr<Program> buildProgram(
     return prog;
 }
 
-// ===========================================================================
 // Human-readable AST dump
 // ===========================================================================
 
@@ -1401,6 +1728,22 @@ std::string exprStr(const Expr &e) {
             return s + "\"";
         }
         case Expr::STR_LIT: return "\"" + e.text + "\"";
+        case Expr::DICT_LIT: {
+            std::string s = "{";
+            for (size_t i = 0; i < e.dictItems.size(); ++i) {
+                if (i) s += ", ";
+                s += exprStr(*e.dictItems[i].first) + ": " + exprStr(*e.dictItems[i].second);
+            }
+            return s + "}";
+        }
+        case Expr::ARRAY_LIT: {
+            std::string s = "[";
+            for (size_t i = 0; i < e.arrayItems.size(); ++i) {
+                if (i) s += ", ";
+                s += exprStr(*e.arrayItems[i]);
+            }
+            return s + "]";
+        }
         case Expr::THIS: return "this";
         case Expr::NULLPTR: return "nullptr";
         case Expr::BINARY: return "(" + exprStr(*e.lhs) + " " + op + " " + exprStr(*e.rhs) + ")";
@@ -1429,6 +1772,7 @@ std::string exprStr(const Expr &e) {
             if (!e.newType.empty()) {
                 std::string s = "new " + typeToString(e.newType);
                 if (e.newBrackets) s += e.arraySize ? "[" + exprStr(*e.arraySize) + "]" : "[]";
+                else s += "(" + joinArgs(e.args) + ")";
                 return s;
             }
             return "new " + exprStr(*e.target) + "(" + joinArgs(e.args) + ")";
@@ -1576,7 +1920,13 @@ void printDecl(std::ostream &os, const Decl &d, int depth) {
         }
         case Decl::VARIABLE:
             os << pad << "var " << d.ret.toString() << " " << d.name;
-            if (!d.modifiers.empty() && d.modifiers.back() == "var") os << "";
+            if (d.initExpr) {
+                const Expr &init = *d.initExpr;
+                const bool isCallInit = (init.kind == Expr::CALL && init.callee
+                    && init.callee->kind == Expr::IDENT && init.callee->text == d.name);
+                if (isCallInit) os << "(" << joinArgs(init.args) << ")";
+                else { os << " = "; printExpr(os, init); }
+            }
             os << "\n";
             return;
         case Decl::CLASS:

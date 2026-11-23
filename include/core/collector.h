@@ -14,6 +14,8 @@
 #include "core/utils.h"
 
 #include "features/macro.h"
+#include "features/native_index.h"
+#include "features/ely_index.h"
 
 
 namespace fs = std::filesystem;
@@ -40,8 +42,8 @@ struct ProjectConfig {
     std::unordered_map<std::string, int> settings;
 
     // Toolchain (manager.json "compiler"): used for stdlib include resolution.
-    std::string compilerPath;   // e.g. "g++"
-    std::string compilerType;    // e.g. "g++" / "gcc" / "clang++"
+    std::string compilerPath;   // "g++"
+    std::string compilerType;    // "g++" / "gcc" / "clang++"
 };
 
 struct ModuleInfo {
@@ -84,6 +86,9 @@ private:
     // external ("<...>") includes resolved via the toolchain (stdlib)
     std::vector<fs::path> externalIncludes;
 
+    Elica::Features::NativeSymbolIndex externalIndex;
+    Elica::Features::ElySymbolIndex elyIndex;
+
     fs::path locateModule(const std::string &moduleName) const;
 
     friend class Elica::Features::Preprocess::Preprocessor;
@@ -111,6 +116,11 @@ public:
     const std::vector<fs::path> &getNativeHeaderFiles() const { return this->nativeHeaderFiles; }
     const std::vector<fs::path> &getExternalLibraries() const { return this->externalLibs; }
 
+    Elica::Features::NativeSymbolIndex &getExternalIndex() { return externalIndex; }
+    const Elica::Features::NativeSymbolIndex &getExternalIndex() const { return externalIndex; }
+    Elica::Features::ElySymbolIndex &getElyIndex() { return elyIndex; }
+    const Elica::Features::ElySymbolIndex &getElyIndex() const { return elyIndex; }
+    
     void pushError(Error e) { this->errors.push_back(e); }
 
     int traceErrors();

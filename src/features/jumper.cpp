@@ -207,6 +207,7 @@ void Jumper::scanIncludes(const string &masked, const fs::path &fromFile) {
                     fs::path sys = toolchain->resolveInclude(target, lang);
                     if (!sys.empty()) {
                         project.addExternalInclude(sys);
+                        project.getExternalIndex().indexHeader(sys);
                     }
                 }
                 pos = end + 1;
