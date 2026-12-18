@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "parser/ast_maker.h"
 
+#include <cctype>
+#include <cstdlib>
+#include <functional>
 #include <iostream>
+#include <map>
+#include <set>
 #include <sstream>
 
 #include "lexer/token.h"
@@ -16,6 +21,7 @@ namespace {
 
 struct Ctx {
     const std::vector<Lex::Token> &tokens;
+    std::string file;
     const ParseNode *child(const ParseNode &n, size_t i) const {
         return (i < n.children.size()) ? n.children[i].get() : nullptr;
     }
@@ -26,15 +32,55 @@ struct Ctx {
     }
 };
 
-::Elica::Core::Position posOf(const ParseNode &n, const Ctx &) {
-    if (n.tokenIndex >= 0) return {}; // leaf: assigned in makeX via leafContext
+::Elica::Core::Position firstPos(const ParseNode &n, const Ctx &ctx) {
+    if (n.tokenIndex >= 0 && n.tokenIndex < static_cast<int>(ctx.tokens.size()))
+        return ctx.tokens[static_cast<size_t>(n.tokenIndex)].position;
+    for (const auto &ch : n.children) {
+        auto p = firstPos(*ch, ctx);
+        if (p.line != 0 || p.column != 0) return p;
+    }
     return {};
+}
+
+::Elica::Core::Position posOf(const ParseNode &n, const Ctx &) {
+    if (n.tokenIndex >= 0) return {}; // legacy helper kept for compatibility
+    return {};
+}
+
+void stampExpr(Expr &e, const ParseNode &n, const Ctx &ctx) {
+    auto p = firstPos(n, ctx);
+    if (e.pos.line == 0 && e.pos.column == 0) e.pos = p;
+    if (e.origin.file.empty())
+        e.origin = {ctx.file, static_cast<uint32_t>(p.line), static_cast<uint32_t>(p.column)};
+}
+void stampStmt(Stmt &s, const ParseNode &n, const Ctx &ctx) {
+    auto p = firstPos(n, ctx);
+    if (s.pos.line == 0 && s.pos.column == 0) s.pos = p;
+    if (s.origin.file.empty())
+        s.origin = {ctx.file, static_cast<uint32_t>(p.line), static_cast<uint32_t>(p.column)};
+}
+void stampDecl(Decl &d, const ParseNode &n, const Ctx &ctx) {
+    auto p = firstPos(n, ctx);
+    if (d.pos.line == 0 && d.pos.column == 0) d.pos = p;
+    if (d.origin.file.empty())
+        d.origin = {ctx.file, static_cast<uint32_t>(p.line), static_cast<uint32_t>(p.column)};
 }
 
 std::string leafText(const ParseNode &n, const Ctx &ctx) {
     if (n.tokenIndex >= 0 && n.tokenIndex < static_cast<int>(ctx.tokens.size()))
         return ctx.tokens[static_cast<size_t>(n.tokenIndex)].lexeme;
     return n.symbol;
+}
+
+// Concatenated lexeme text of an op_sym node (handles "[]", "()", etc.).
+std::string opSymText(const ParseNode &n, const Ctx &ctx) {
+    auto rec = [&](auto &&self, const ParseNode &node) -> std::string {
+        if (node.children.empty()) return leafText(node, ctx);
+        std::string out;
+        for (const auto &ch : node.children) out += self(self, *ch);
+        return out;
+    };
+    return rec(rec, n);
 }
 
 // Descend single-child nonterminal chains to the terminal and return its text.
@@ -68,25 +114,45 @@ std::string collectTemplateArgs(const ParseNode &n, const Ctx &ctx) {
     std::string out;
     auto walk = [&](auto &&self, const ParseNode &node) -> void {
         if (node.children.empty()) return;
-        if (node.children.size() == 1) { self(self, *node.children[0]); return; }
-        if (node.children.size() == 3) {
-            self(self, *node.children[0]);
-            self(self, *node.children[2]);
+        // template_arg wraps type | num: handle it BEFORE generic descent so
+        // that its single-child chain is not swallowed.
+        if (node.symbol == "template_arg") {
+            if (!node.children.empty()) {
+                const ParseNode &inner = *node.children[0];
+                if (!out.empty()) out += ", ";
+                if (inner.symbol == "type") out += toType(inner, ctx).toString();
+                else if (inner.symbol == "num") out += leafText(inner, ctx);
+                else out += leafText(inner, ctx);
+            }
             return;
         }
-        // template_arg leaf: type | num
-        if (node.symbol == "template_arg" && !node.children.empty()) {
-            if (!out.empty()) out += ", ";
-            const ParseNode &inner = *node.children[0];
-            if (inner.symbol == "type") {
-                out += toType(inner, ctx).toString();
-            } else if (inner.symbol == "num") {
-                out += leafText(inner, ctx);
+        if (node.symbol == "template_args") {
+            if (node.children.size() == 3) {
+                self(self, *node.children[0]);
+                self(self, *node.children[2]);
+            } else if (!node.children.empty()) {
+                self(self, *node.children[0]);
             }
+            return;
         }
+        for (const auto &ch : node.children) self(self, *ch);
     };
     walk(walk, n);
     return out;
+}
+
+// Collect template parameter names (`<typename T, class U>` / Ely `<T, U>`).
+void collectTemplateParamNames(const ParseNode &n, const Ctx &ctx,
+                               std::vector<std::string> &out) {
+    if (n.symbol == "template_param") {
+        const ParseNode *idNode = nullptr;
+        for (const auto &ch : n.children) {
+            if (ch->symbol == "id") { idNode = ch.get(); break; }
+        }
+        if (idNode) out.push_back(leafText(*idNode, ctx));
+        return;
+    }
+    for (const auto &ch : n.children) collectTemplateParamNames(*ch, ctx, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -105,7 +171,12 @@ std::string idPathText(const ParseNode &n, const Ctx &ctx, bool dotAsScope = fal
 }
 
 void collectTypeWord(TypeRef &t, const ParseNode &n, const Ctx &ctx) {
-    if (n.children.empty()) { t.words.push_back(leafText(n, ctx)); return; }
+    if (n.children.empty()) {
+        const std::string w = leafText(n, ctx);
+        if (w == "const") t.isConst = true;
+        else if (w != "volatile") t.words.push_back(w);
+        return;
+    }
     const std::string &s0 = n.children[0]->symbol;
     
     if (s0 == ".") {
@@ -162,6 +233,7 @@ TypeRef toType(const ParseNode &n, const Ctx &ctx) {
 
 std::vector<ExprPtr> interpParts(const std::string &raw, Lex::LexerLanguage lang);
 ExprPtr toExpr(const ParseNode &n, const Ctx &ctx);
+ExprPtr toExprImpl(const ParseNode &n, const Ctx &ctx);
 
 ExprPtr toDictInit(const ParseNode &n, const Ctx &ctx);
 ExprPtr toArrayInit(const ParseNode &n, const Ctx &ctx);
@@ -187,6 +259,12 @@ std::vector<ExprPtr> toArgs(const ParseNode &n, const Ctx &ctx) {
 }
 
 ExprPtr toExpr(const ParseNode &n, const Ctx &ctx) {
+    auto e = toExprImpl(n, ctx);
+    if (e) stampExpr(*e, n, ctx);
+    return e;
+}
+
+ExprPtr toExprImpl(const ParseNode &n, const Ctx &ctx) {
     const std::string &s = n.symbol;
     if (s == "dict_init") return toDictInit(n, ctx);
     if (s == "array_init") return toArrayInit(n, ctx);
@@ -303,7 +381,9 @@ ExprPtr toExpr(const ParseNode &n, const Ctx &ctx) {
         if (body.children[0]->symbol == "type") {
             e->newType = toType(*body.children[0], ctx);
             const ParseNode *arr = C.child(body, 1);
-            if (arr && arr->children.size() == 3) { e->newBrackets = true; e->arraySize = toExpr(*arr->children[1], ctx); }
+            if (arr && arr->symbol == "(" && body.children.size() >= 4) {
+                e->args = toArgs(*body.children[2], ctx);
+            } else if (arr && arr->children.size() == 3) { e->newBrackets = true; e->arraySize = toExpr(*arr->children[1], ctx); }
             else if (arr && arr->children.size() == 2) { e->newBrackets = true; }
         } else if (body.children[0]->symbol == "id_path") {
             // new id_path(args) — constructor call with qualified name
@@ -316,6 +396,10 @@ ExprPtr toExpr(const ParseNode &n, const Ctx &ctx) {
             if (body.children.size() == 4) {           // primary ( args )
                 e->args = toArgs(*body.children[2], ctx);
             }
+        }
+        if (e->newType.empty() && e->target && e->target->kind == Expr::IDENT) {
+            e->newType.words.push_back(e->target->text);
+            e->target.reset();
         }
         return e;
     }
@@ -332,12 +416,6 @@ ExprPtr toExpr(const ParseNode &n, const Ctx &ctx) {
     if (s == "postfix") {
         if (n.children.size() == 1) return toExpr(*n.children[0], ctx);
         const std::string &op = n.children[1]->symbol;
-        if (n.children.size() == 7) {                      // <template> (args)
-            auto e = Expr::make(Expr::CALL, "call", ::Elica::Core::Position());
-            e->callee = toExpr(*n.children[0], ctx);
-            e->args   = toArgs(*n.children[5], ctx);
-            return e;
-        }
         if (n.children.size() == 4 && op == "(") {         // call
             auto e = Expr::make(Expr::CALL, "call", ::Elica::Core::Position());
             e->callee = toExpr(*n.children[0], ctx);
@@ -423,22 +501,24 @@ ExprPtr toDictInit(const ParseNode &n, const Ctx &ctx) {
     if (n.children.size() < 2) return e;
     const ParseNode &items = *n.children[1];
     auto walk = [&](auto &&self, const ParseNode &node) -> void {
-        if (node.children.empty()) return;
-        if (node.children.size() == 3) {
-            self(self, *node.children[0]);
-            const ParseNode &di = *node.children[2];
-            e->dictItems.emplace_back(
-                toExpr(*ctx.expect(di, 0), ctx),
-                toExpr(*ctx.expect(di, 2), ctx));
-            return;
-        }
         if (node.symbol == "dict_item") {
-            e->dictItems.emplace_back(
-                toExpr(*ctx.expect(node, 0), ctx),
-                toExpr(*ctx.expect(node, 2), ctx));
+            if (node.children.size() >= 3) {
+                e->dictItems.emplace_back(
+                    toExpr(*ctx.expect(node, 0), ctx),
+                    toExpr(*ctx.expect(node, 2), ctx));
+            }
             return;
         }
-        self(self, *node.children[0]);
+        if (node.symbol == "dict_items") {
+            if (node.children.size() == 3) {
+                self(self, *node.children[0]);
+                self(self, *node.children[2]);
+            } else if (!node.children.empty()) {
+                self(self, *node.children[0]);
+            }
+            return;
+        }
+        for (const auto &ch : node.children) self(self, *ch);
     };
     walk(walk, items);
     return e;
@@ -564,6 +644,59 @@ TypeRef extractTemplateArg(const TypeRef &t, const std::string &base) {
     return r;
 }
 
+std::string inferLiteralType(const ExprPtr &e) {
+    if (!e) return "any";
+    switch (e->kind) {
+        case Expr::INT_LIT:   return "int";
+        case Expr::FLT_LIT:   return "flt";
+        case Expr::STR_LIT:   return "str";
+        case Expr::CHAR_LIT:  return "char";
+        case Expr::BOOL_LIT:  return "bool";
+        case Expr::INTERP_STR: return "str";
+        default: return "any";
+    }
+}
+
+std::string inferCollectionElemType(const std::vector<ExprPtr> &vals) {
+    std::string t;
+    for (const auto &v : vals) {
+        std::string vt = inferLiteralType(v);
+        if (vt == "any") return "any";
+        if (t.empty()) t = vt;
+        else if (t != vt) return "any";
+    }
+    return t.empty() ? "any" : t;
+}
+
+ExprPtr prepareDictInit(ExprPtr lit) {
+    if (!lit) return lit;
+    lit->isInitList = true;
+    for (auto &[k, v] : lit->dictItems) {
+        if (!k) continue;
+        if (k->kind == Expr::IDENT || k->kind == Expr::INT_LIT ||
+            k->kind == Expr::FLT_LIT) {
+            auto ks = Expr::make(Expr::STR_LIT, k->text, k->pos);
+            ks->origin = k->origin;
+            k = ks;
+        }
+    }
+    return lit;
+}
+
+ExprPtr prepareArrayInit(ExprPtr lit) {
+    if (lit) lit->isInitList = true;
+    return lit;
+}
+
+TypeRef typedCollection(TypeRef t, const std::string &base,
+                        const std::string &elemInferred) {
+    if (t.words.empty()) return t;
+    if (t.words[0] == base) {
+        t.words[0] = base + "<" + (elemInferred.empty() ? "any" : elemInferred) + ">";
+    }
+    return t;
+}
+
 void emitAssignExpand(
     std::vector<StmtPtr> &out,
     ExprPtr target,
@@ -586,43 +719,15 @@ void emitAssignExpand(
         else if (value && value->kind == Expr::ARRAY_LIT) eff.words = {"arr<any>"};
     }
 
-    // ---- dict ----
+    // ---- dict literal -> C++ init-list `{{"key", value}, ...}` ----
     if (value && value->kind == Expr::DICT_LIT && isTypeOf(eff, "dict")) {
-        TypeRef t = resolveDefault(eff, "dict");
-        auto ne = Expr::make(Expr::NEW_EXPR, "new", ::Elica::Core::Position());
-        ne->newType = t;
-        makeAssign(target, ne);
-
-        TypeRef elem = extractTemplateArg(t, "dict");
-        if (elem.words.empty()) elem.words.push_back("any");
-
-        for (auto &[k, v] : value->dictItems) {
-            auto member = Expr::make(Expr::MEMBER, ".", ::Elica::Core::Position());
-            member->base = target;
-            member->members.push_back(k ? k->text : "");
-            emitAssignExpand(out, member, v, elem);
-        }
+        makeAssign(target, prepareDictInit(value));
         return;
     }
 
-    // ---- arr ----
+    // ---- arr literal -> C++ init-list `{v1, v2, ...}` ----
     if (value && value->kind == Expr::ARRAY_LIT && isTypeOf(eff, "arr")) {
-        TypeRef t = resolveDefault(eff, "arr");
-        auto ne = Expr::make(Expr::NEW_EXPR, "new", ::Elica::Core::Position());
-        ne->newType = t;
-        makeAssign(target, ne);
-
-        TypeRef elem = extractTemplateArg(t, "arr");
-        if (elem.words.empty()) elem.words.push_back("any");
-
-        for (size_t i = 0; i < value->arrayItems.size(); ++i) {
-            auto idxLit = Expr::make(Expr::INT_LIT, std::to_string(i),
-                                    ::Elica::Core::Position());
-            auto index = Expr::make(Expr::INDEX, "[]", ::Elica::Core::Position());
-            index->base  = target;
-            index->index = idxLit;
-            emitAssignExpand(out, index, value->arrayItems[i], elem);
-        }
+        makeAssign(target, prepareArrayInit(value));
         return;
     }
 
@@ -640,13 +745,27 @@ std::vector<StmtPtr> lowerTopInit(
     return out;
 }
 
+std::vector<StmtPtr> toStmtsImpl(const ParseNode &n, const Ctx &ctx);
+
 std::vector<StmtPtr> toStmts(const ParseNode &n, const Ctx &ctx) {
+    auto v = toStmtsImpl(n, ctx);
+    for (auto &s : v) if (s) stampStmt(*s, n, ctx);
+    return v;
+}
+
+std::vector<StmtPtr> toStmtsImpl(const ParseNode &n, const Ctx &ctx) {
     const std::string &s = n.symbol;
     if (s == "stmt") return toStmts(*ctx.expect(n, 0), ctx);
 
     if (s == "expr_stmt") {
         auto st = makeStmt(Stmt::EXPR_STMT, n);
         st->expr = toExpr(*ctx.expect(n, 0), ctx);
+        if (st->expr && st->expr->kind == Expr::ASSIGN && st->expr->value) {
+            if (st->expr->value->kind == Expr::DICT_LIT)
+                st->expr->value = prepareDictInit(st->expr->value);
+            else if (st->expr->value->kind == Expr::ARRAY_LIT)
+                st->expr->value = prepareArrayInit(st->expr->value);
+        }
         return {st};
     }
     if (s == "block") {
@@ -664,6 +783,12 @@ std::vector<StmtPtr> toStmts(const ParseNode &n, const Ctx &ctx) {
             out.insert(out.end(), tail.begin(), tail.end());
         }
         return out;
+    }
+    if (s == "loc_var_decl") {
+        const std::string loc = leafText(*ctx.expect(n, 0), ctx);
+        auto v = toStmts(*ctx.expect(n, 1), ctx);
+        for (auto &st : v) if (st && st->kind == Stmt::VAR_DECL) st->storage = loc;
+        return v;
     }
     if (s == "var_decl") {
         std::vector<StmtPtr> out;
@@ -685,65 +810,34 @@ std::vector<StmtPtr> toStmts(const ParseNode &n, const Ctx &ctx) {
         for (auto &d : parseVarDecl(n, ctx)) {
             const bool plainPtr = (d.type.pointerDepth == 0 && !d.type.isReference);
 
-            // ---- dict md = {"k": v, ...}  →  dict<any> md = new dict<any>(); md.k = v; ...
+            // ---- dict d = {"k": v, ...}  ->  dict<T> d = {{"k", v}, ...};
             if (plainPtr && d.init && d.init->kind == Expr::DICT_LIT
                 && isTypeOf(d.type, "dict")) {
-                TypeRef t = resolveDefault(d.type, "dict");
-
+                std::vector<ExprPtr> vals;
+                for (const auto &[k, v] : d.init->dictItems) {
+                    (void)k;
+                    vals.push_back(v);
+                }
+                TypeRef t = typedCollection(d.type, "dict",
+                                            inferCollectionElemType(vals));
                 auto declStmt = makeStmt(Stmt::VAR_DECL, n);
                 declStmt->type = t;
                 declStmt->name = d.name;
-                auto newExpr = Expr::make(Expr::NEW_EXPR, "new", ::Elica::Core::Position());
-                newExpr->newType = t;
-                declStmt->initExpr = newExpr;
+                declStmt->initExpr = prepareDictInit(d.init);
                 out.push_back(declStmt);
-
-                for (auto &[key, value] : d.init->dictItems) {
-                    const std::string keyStr = key ? key->text : "";
-
-                    auto member = Expr::make(Expr::MEMBER, ".", ::Elica::Core::Position());
-                    member->base = Expr::make(Expr::IDENT, d.name, ::Elica::Core::Position());
-                    member->members.push_back(keyStr);
-
-                    auto assign = Expr::make(Expr::ASSIGN, "=", ::Elica::Core::Position());
-                    assign->target = member;
-                    assign->value  = value;
-
-                    auto stmt = makeStmt(Stmt::EXPR_STMT, n);
-                    stmt->expr = assign;
-                    out.push_back(stmt);
-                }
                 continue;
             }
 
-            // ---- arr x = [a, b]  →  arr<any> x = new arr<any>(); x[0] = a; x[1] = b;
+            // ---- arr a = [x, y]  ->  arr<T> a = {x, y};
             if (plainPtr && d.init && d.init->kind == Expr::ARRAY_LIT
                 && isTypeOf(d.type, "arr")) {
-                TypeRef t = resolveDefault(d.type, "arr");
-
+                TypeRef t = typedCollection(d.type, "arr",
+                                            inferCollectionElemType(d.init->arrayItems));
                 auto declStmt = makeStmt(Stmt::VAR_DECL, n);
                 declStmt->type = t;
                 declStmt->name = d.name;
-                auto newExpr = Expr::make(Expr::NEW_EXPR, "new", ::Elica::Core::Position());
-                newExpr->newType = t;
-                declStmt->initExpr = newExpr;
+                declStmt->initExpr = prepareArrayInit(d.init);
                 out.push_back(declStmt);
-
-                for (size_t i = 0; i < d.init->arrayItems.size(); ++i) {
-                    auto idxLit = Expr::make(Expr::INT_LIT, std::to_string(i),
-                                            ::Elica::Core::Position());
-                    auto index = Expr::make(Expr::INDEX, "[]", ::Elica::Core::Position());
-                    index->base  = Expr::make(Expr::IDENT, d.name, ::Elica::Core::Position());
-                    index->index = idxLit;
-
-                    auto assign = Expr::make(Expr::ASSIGN, "=", ::Elica::Core::Position());
-                    assign->target = index;
-                    assign->value  = d.init->arrayItems[i];
-
-                    auto stmt = makeStmt(Stmt::EXPR_STMT, n);
-                    stmt->expr = assign;
-                    out.push_back(stmt);
-                }
                 continue;
             }
 
@@ -829,6 +923,12 @@ std::vector<StmtPtr> toStmts(const ParseNode &n, const Ctx &ctx) {
         }
         return {st};
     }
+    if (s == "raise_stmt") {
+        auto st = makeStmt(Stmt::RAISE, n);
+        const ParseNode *eo = ctx.child(n, 1);
+        if (eo && !eo->children.empty()) st->expr = toExpr(*eo->children[0], ctx);
+        return {st};
+    }
     if (s == "for_in_stmt") {
         auto st = makeStmt(Stmt::FOR_IN, n);
         st->type = toType(*ctx.expect(n, 2), ctx);
@@ -865,6 +965,10 @@ std::vector<StmtPtr> toStmts(const ParseNode &n, const Ctx &ctx) {
         auto st = makeStmt(Stmt::RETURN, n);
         const ParseNode *eo = ctx.child(n, 1);
         if (eo && !eo->children.empty()) st->expr = toExpr(*eo->children[0], ctx);
+        if (st->expr && st->expr->kind == Expr::DICT_LIT)
+            st->expr = prepareDictInit(st->expr);
+        else if (st->expr && st->expr->kind == Expr::ARRAY_LIT)
+            st->expr = prepareArrayInit(st->expr);
         return {st};
     }
     if (s == "break_stmt")    return {makeStmt(Stmt::BREAK, n)};
@@ -890,22 +994,12 @@ std::vector<std::string> collectMods(const ParseNode &n, const Ctx &ctx) {
     std::vector<std::string> out;
     auto walk = [&](auto &&self, const ParseNode &node) -> void {
         if (node.children.empty()) return;
-        if (node.children.size() == 1) {
-            const std::string &c0 = node.children[0]->symbol;
-            if (c0 == "ely_mod" || c0 == "c_mod" || c0 == "cpp_mod" || c0 == "cv" || c0 == "cv_qual") {
-                // single modifier (or cv chain)
-                if (node.children[0]->children.empty()) {
-                    out.push_back(leafText(*node.children[0], ctx));
-                } else self(self, *node.children[0]);
-            } else {
-                self(self, *node.children[0]);
-            }
+        if (node.symbol == "ely_mod" || node.symbol == "c_mod"
+            || node.symbol == "cpp_mod" || node.symbol == "cv") {
+            out.push_back(terminalLeafText(node, ctx));
             return;
         }
-        if (node.children.size() >= 2) {
-            self(self, *node.children[0]);
-            self(self, *node.children[1]);
-        }
+        for (const auto &ch : node.children) self(self, *ch);
     };
     walk(walk, n);
     return out;
@@ -970,7 +1064,15 @@ std::vector<std::pair<TypeRef, std::string>> toParams(const ParseNode &n, const 
     return out;
 }
 
+std::vector<DeclPtr> toDeclsImpl(const ParseNode &n, const Ctx &ctx);
+
 std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx) {
+    auto v = toDeclsImpl(n, ctx);
+    for (auto &d : v) if (d) stampDecl(*d, n, ctx);
+    return v;
+}
+
+std::vector<DeclPtr> toDeclsImpl(const ParseNode &n, const Ctx &ctx) {
     std::vector<DeclPtr> out;
     const std::string &s = n.symbol;
 
@@ -1069,7 +1171,6 @@ std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx) {
         
         size_t nameIdx = ely ? 3 : 2;
         size_t paramsIdx = ely ? 6 : 4;  // сдвинуто из-за ely_template_params
-        size_t bodyIdx = ely ? 8 : 6;
         
         const ParseNode *nameNode = ctx.expect(n, nameIdx);
         d->name = leafText(*nameNode, ctx);
@@ -1078,17 +1179,7 @@ std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx) {
         if (ely) {
             const ParseNode *tpl = ctx.child(n, 4);  // ely_template_params
             if (tpl && !tpl->children.empty()) {
-                const ParseNode &list = *tpl->children[1];  // template_param_list
-                auto collect = [&](auto &&self, const ParseNode &node) -> void {
-                    if (node.children.empty()) return;
-                    if (node.children.size() == 1) { self(self, *node.children[0]); return; }
-                    if (node.children.size() == 3) { self(self, *node.children[0]); self(self, *node.children[2]); return; }
-                    const ParseNode *idNode = ctx.child(node, 0);
-                    if (idNode && idNode->symbol == "id") {
-                        d->templateParams.push_back(leafText(*idNode, ctx));
-                    }
-                };
-                collect(collect, list);
+                collectTemplateParamNames(*tpl, ctx, d->templateParams);
             }
         }
         
@@ -1098,8 +1189,20 @@ std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx) {
             d->params = toParams(*pl, ctx, defaults);
             d->defaultArgs = std::move(defaults);
         }
-        const ParseNode *bodyNode = ctx.child(n, bodyIdx);
-        if (bodyNode && bodyNode->symbol == "block") d->body = wrapBlock(toStmts(*bodyNode, ctx));
+        const ParseNode *bodyNode = nullptr;
+        for (const auto &ch : n.children) {
+            if (ch && ch->symbol == "block") { bodyNode = ch.get(); break; }
+        }
+        if (ely) {
+            // trailing `const` qualifier on an Ely method
+            for (size_t i = 8; i < n.children.size(); ++i) {
+                if (n.children[i] && n.children[i]->symbol == "const") {
+                    d->modifiers.push_back("const");
+                    break;
+                }
+            }
+        }
+        if (bodyNode) d->body = wrapBlock(toStmts(*bodyNode, ctx));
         out.push_back(d);
         return out;
     }
@@ -1115,7 +1218,7 @@ std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx) {
             d->name = leafText(*ctx.expect(n, 2), ctx);
         } else if (second == "operator") {          // operator overload (no return type)
             d->isOperator = true;
-            d->operatorString = opText(*ctx.expect(n, 2));   // op_sym
+            d->operatorString = opSymText(*ctx.expect(n, 2), ctx);   // op_sym
             pl = ctx.child(n, 4);
         } else if (second == "type") {              // regular function or operator overload
             const ParseNode *third = ctx.child(n, 2);
@@ -1123,7 +1226,7 @@ std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx) {
                 // `ret operator op_sym ( params ) cv block`
                 d->isOperator = true;
                 d->ret = toType(*ctx.expect(n, 1), ctx);
-                d->operatorString = opText(*ctx.expect(n, 3));   // op_sym
+                d->operatorString = opSymText(*ctx.expect(n, 3), ctx);   // op_sym
                 pl = ctx.child(n, 5);
             } else {
                 d->ret = toType(*ctx.expect(n, 1), ctx);
@@ -1153,6 +1256,27 @@ std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx) {
         return out;
     }
 
+    if (s == "ely_fieldop_decl") {              // [mods] Ret fieldop OP ( params ) block
+        auto d = std::make_shared<Decl>();
+        d->kind = Decl::OPERATOR;
+        d->isOperator = true;
+        d->isElyFuncStyle = true;
+        d->modifiers = collectMods(*ctx.expect(n, 0), ctx);
+        d->ret = toType(*ctx.expect(n, 1), ctx);
+        d->operatorString = opSymText(*ctx.expect(n, 3), ctx);
+        d->name = "fieldop " + d->operatorString;
+        const ParseNode *pl = ctx.child(n, 5);
+        if (pl) {
+            std::vector<ExprPtr> defaults;
+            d->params = toParams(*pl, ctx, defaults);
+            d->defaultArgs = std::move(defaults);
+        }
+        const ParseNode *body = ctx.child(n, 7);
+        if (body && body->symbol == "block") d->body = wrapBlock(toStmts(*body, ctx));
+        out.push_back(d);
+        return out;
+    }
+
     // ---- classes / structs --------------------------------------------------
     if (s == "ely_class_decl") {
         auto d = std::make_shared<Decl>();
@@ -1163,17 +1287,7 @@ std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx) {
         // Extract template params
         const ParseNode *tpl = ctx.child(n, 3);  // ely_template_params
         if (tpl && !tpl->children.empty()) {
-            const ParseNode &list = *tpl->children[1];
-            auto collect = [&](auto &&self, const ParseNode &node) -> void {
-                if (node.children.empty()) return;
-                if (node.children.size() == 1) { self(self, *node.children[0]); return; }
-                if (node.children.size() == 3) { self(self, *node.children[0]); self(self, *node.children[2]); return; }
-                const ParseNode *idNode = ctx.child(node, 0);
-                if (idNode && idNode->symbol == "id") {
-                    d->templateParams.push_back(leafText(*idNode, ctx));
-                }
-            };
-            collect(collect, list);
+            collectTemplateParamNames(*tpl, ctx, d->templateParams);
         }
         
         // ely_class_bases at index 4 (сдвинуто)
@@ -1294,9 +1408,11 @@ std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx) {
     if (s == "ely_namespace_decl") {
         auto d = std::make_shared<Decl>();
         d->kind = Decl::NAMESPACE;
-        if (n.children.size() >= 4 && n.children[1]->symbol == "id_path") {
-            // namespace id_path { ely_top_list }
-            d->name = idPathText(*n.children[1], ctx);
+        if (n.children.size() >= 4 && n.children[2]->symbol == "{") {
+            // namespace (id | id_path) { ely_top_list }
+            const ParseNode &nameNode = *n.children[1];
+            d->name = (nameNode.symbol == "id_path") ? idPathText(nameNode, ctx)
+                                                       : leafText(nameNode, ctx);
             const ParseNode *body = ctx.child(n, 3);
             if (body) d->nested = toDecls(*body, ctx);
         } else {
@@ -1311,28 +1427,7 @@ std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx) {
         auto d = std::make_shared<Decl>();
         d->kind = Decl::TEMPLATE;
         const ParseNode *params = ctx.child(n, 2);          // ely_template_params
-        if (params) {
-            auto collect = [&](auto &&self, const ParseNode &node) -> void {
-                if (node.children.empty()) return;
-                if (node.symbol == "ely_template_params") {
-                    if (node.children.size() == 3) {
-                        self(self, *node.children[0]);
-                        self(self, *node.children[2]);
-                        return;
-                    }
-                    self(self, *node.children[0]);
-                    return;
-                }
-                if (node.symbol == "ely_template_param") {
-                    const ParseNode *last = node.children.back().get();
-                    if (last && last->symbol == "id" && last->children.empty())
-                        d->templateParams.push_back(leafText(*last, ctx));
-                    else if (last)
-                        d->templateParams.push_back(leafText(*last, ctx));
-                }
-            };
-            collect(collect, *params);
-        }
+        if (params) collectTemplateParamNames(*params, ctx, d->templateParams);
         const ParseNode *inner = ctx.child(n, 4);
         if (inner) d->nested = toDecls(*inner, ctx);
         out.push_back(d);
@@ -1384,18 +1479,7 @@ std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx) {
         auto d = std::make_shared<Decl>();
         d->kind = Decl::TEMPLATE;
         const ParseNode *params = ctx.child(n, 2);
-        if (params) {
-            auto collect = [&](auto &&self, const ParseNode &node) -> void {
-                if (node.children.empty()) return;
-                if (node.children.size() == 1) { self(self, *node.children[0]); return; }
-                if (node.children.size() == 3) { self(self, *node.children[0]); self(self, *node.children[2]); return; }
-                // template_param leaf
-                const ParseNode *last = node.children[node.children.size() - 1].get();
-                if (last && last->symbol == "id" && last->children.empty())
-                    d->templateParams.push_back(leafText(*last, ctx));
-            };
-            collect(collect, *params);
-        }
+        if (params) collectTemplateParamNames(*params, ctx, d->templateParams);
         const ParseNode *inner = ctx.child(n, 4);
         if (inner) d->nested = toDecls(*inner, ctx);
         out.push_back(d);
@@ -1497,6 +1581,139 @@ std::vector<Lex::Token> extractDirectives(
     return out;
 }
 
+std::string stripNativeDirectives(const std::string &source,
+                                  std::vector<std::string> &directives) {
+    directives.clear();
+    std::string out;
+    out.reserve(source.size());
+    size_t i = 0;
+    const size_t n = source.size();
+    while (i < n) {
+        // current physical line bounds
+        size_t le = source.find('\n', i);
+        if (le == std::string::npos) le = n;
+        size_t p = i;
+        while (p < le && (source[p] == ' ' || source[p] == '\t' || source[p] == '\r')) ++p;
+        const bool isDirective = (p < le && source[p] == '#');
+        if (!isDirective) {
+            out.append(source, i, le - i);
+            if (le < n) out.push_back('\n');
+            i = (le < n) ? le + 1 : n;
+            continue;
+        }
+
+        // collect logical directive line, handling backslash continuations
+        std::string logical;
+        size_t j = i;
+        while (j < n) {
+            size_t end = source.find('\n', j);
+            if (end == std::string::npos) end = n;
+            std::string seg = source.substr(j, end - j);
+            // replace directive physical line with spaces (keep newlines)
+            out.append(seg.size(), ' ');
+            if (end < n) out.push_back('\n');
+            bool cont = false;
+            size_t cut = seg.size();
+            if (cut > 0 && seg[cut - 1] == '\r') --cut;
+            if (cut > 0 && seg[cut - 1] == '\\') {
+                cont = true;
+                --cut;
+            }
+            logical += seg.substr(0, cut);
+            j = (end < n) ? end + 1 : n;
+            if (!cont) break;
+        }
+        directives.push_back(logical);
+        i = j;
+    }
+    return out;
+}
+
+void addNativeDefineDeclarations(Program &program,
+                                 const std::vector<std::string> &directives) {
+    auto trim = [](std::string s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return (a == std::string::npos) ? std::string() : s.substr(a, b - a + 1);
+    };
+    for (const auto &rawDir : directives) {
+        std::string d = trim(rawDir);
+        if (d.empty() || d[0] != '#') continue;
+        std::string rest = trim(d.substr(1));
+        if (rest.rfind("define", 0) != 0) continue;
+        if (rest.size() > 6 && (std::isalnum(static_cast<unsigned char>(rest[6])) || rest[6] == '_'))
+            continue;
+        rest = trim(rest.substr(6));
+        if (rest.empty()) continue;
+        size_t k = 0;
+        while (k < rest.size() &&
+               (std::isalnum(static_cast<unsigned char>(rest[k])) || rest[k] == '_')) k++;
+        const std::string name = rest.substr(0, k);
+        if (name.empty()) continue;
+
+        auto addDecl = [&](const std::string &body) {
+            auto decl = std::make_shared<Decl>();
+            decl->kind = Decl::VARIABLE;
+            decl->name = name;
+            decl->ret.words.push_back("any");
+            decl->macroBody = body;
+            decl->modifiers = {"native", "macro"};
+            program.decls.push_back(decl);
+        };
+
+        // Function-like macro: `#define NAME(a, b) body`
+        if (k < rest.size() && rest[k] == '(') {
+            int depth = 0;
+            size_t close = std::string::npos;
+            for (size_t i = k; i < rest.size(); ++i) {
+                if (rest[i] == '(') depth++;
+                else if (rest[i] == ')') {
+                    depth--;
+                    if (depth == 0) { close = i; break; }
+                }
+            }
+            if (close == std::string::npos) continue;
+            const std::string paramsStr = rest.substr(k + 1, close - k - 1);
+            const std::string body = trim(rest.substr(close + 1));
+            std::vector<std::string> paramNames;
+            bool variadic = false;
+            size_t p = 0;
+            while (p <= paramsStr.size()) {
+                size_t comma = paramsStr.find(',', p);
+                if (comma == std::string::npos) comma = paramsStr.size();
+                std::string pn = trim(paramsStr.substr(p, comma - p));
+                if (pn == "...") variadic = true;
+                else if (!pn.empty()) paramNames.push_back(pn);
+                if (comma == paramsStr.size()) break;
+                p = comma + 1;
+            }
+            if (variadic) continue;   // variadic macros are stripped, not declared
+
+            auto decl = std::make_shared<Decl>();
+            decl->kind = Decl::FUNCTION;
+            decl->name = name;
+            decl->ret.words.push_back("any");
+            for (const auto &pn : paramNames) {
+                TypeRef pt;
+                pt.words.push_back("any");
+                decl->params.emplace_back(pt, pn);
+            }
+            decl->modifiers = {"native", "macro"};
+            // Presence fact only: never expanded in Ely. Raw text is kept for
+            // native-side stages.
+            decl->macroBody = body;
+            program.decls.push_back(decl);
+            continue;
+        }
+
+        std::string value = trim(rest.substr(k));
+        if (value.empty()) continue;
+        // Presence fact only: object-like macro is declared as `any` with raw
+        // body; it is not substituted/expanded in Ely code.
+        addDecl(value);
+    }
+}
+
 std::vector<Lex::Token> stripEof(const std::vector<Lex::Token> &tokens) {
     std::vector<Lex::Token> out;
     out.reserve(tokens.size());
@@ -1515,7 +1732,8 @@ std::vector<Lex::Token> stripEof(const std::vector<Lex::Token> &tokens) {
 
 std::shared_ptr<Earley::ParseNode> parseTokens(
     const std::vector<Lex::Token> &tokens,
-    Lex::LexerLanguage lang
+    Lex::LexerLanguage lang,
+    const std::filesystem::path &file
 ) {
     std::vector<Lex::Token> input;
     input.reserve(tokens.size());
@@ -1534,7 +1752,7 @@ std::shared_ptr<Earley::ParseNode> parseTokens(
     }
 
     Earley::EarleyParser p;
-    auto tree = p.parse(input, g);
+    auto tree = p.parse(input, g, 4'000'000, file);
     if (!tree) return nullptr;
     return *tree;
 }
@@ -1577,7 +1795,7 @@ ExprPtr parseElyInterpolated(const std::string &frag, Lex::LexerLanguage lang) {
     if (!tree) return simple;
     const auto &root = *tree;
     if (!root || root->children.empty()) return simple;
-    Ctx cctx{input};
+    Ctx cctx{input, ""};
     return toExpr(*root->children[0], cctx);
 }
 
@@ -1671,7 +1889,7 @@ std::shared_ptr<Program> buildProgram(
     const Earley::ParseNode &tree,
     const std::vector<Lex::Token> &tokens,
     const std::string &fileName) {
-    Ctx ctx{tokens};
+    Ctx ctx{tokens, fileName};
     auto prog = std::make_shared<Program>();
     prog->fileName = fileName;
     if (tree.children.empty()) return prog;
@@ -1690,6 +1908,157 @@ std::shared_ptr<Program> buildProgram(
         auto decls = toDecls(*top, ctx);
         for (auto &d : decls) prog->decls.push_back(d);
     }
+
+    // ---- F3OPL constructor synthesis -------------------------------------
+    // Every class/struct with `wait` fields gets a synthesized constructor:
+    // params = wait fields (base fields first, then own; no-default before
+    // defaulted, declaration order preserved). `unwait` fields are assigned
+    // from their initializers instead of becoming parameters.
+    std::map<std::string, Decl*> classByName;
+    std::function<void(const std::vector<DeclPtr> &)> indexClasses =
+        [&](const std::vector<DeclPtr> &list) {
+        for (const auto &d : list) {
+            if (!d) continue;
+            if (d->kind == Decl::CLASS || d->kind == Decl::STRUCT) classByName[d->name] = d.get();
+            indexClasses(d->members);
+            indexClasses(d->nested);
+        }
+    };
+    indexClasses(prog->decls);
+
+    auto hasMod = [](const Decl &d, const std::string &m) {
+        for (const auto &x : d.modifiers) if (x == m) return true;
+        return false;
+    };
+    struct WaitField { TypeRef type; std::string name; ExprPtr def;
+                       bool wait = false, unwait = false, temp = false; };
+    std::function<void(const Decl &, std::set<std::string> &, std::vector<WaitField> &)>
+    collectFields = [&](const Decl &cls, std::set<std::string> &seen, std::vector<WaitField> &out) {
+        if (seen.count(cls.name)) return;
+        seen.insert(cls.name);
+        for (const auto &b : cls.bases) {
+            auto it = classByName.find(b);
+            if (it != classByName.end()) collectFields(*it->second, seen, out);
+        }
+        for (const auto &m : cls.members) {
+            if (!m || m->kind != Decl::VARIABLE) continue;
+            if (hasMod(*m, "static")) continue;   // static init is not ctor work
+            bool isWait = hasMod(*m, "wait");
+            bool isUnwait = hasMod(*m, "unwait");
+            bool hasInit = static_cast<bool>(m->initExpr);
+            // wait/unwait fields always participate; plain fields only if initialized
+            if (!isWait && !isUnwait && !hasInit) continue;
+            WaitField wf;
+            wf.type = m->ret;
+            wf.name = m->name;
+            wf.def = m->initExpr;
+            wf.wait = isWait;
+            wf.unwait = isUnwait && !isWait;
+            wf.temp = hasMod(*m, "temp");
+            out.push_back(std::move(wf));
+        }
+    };
+    std::function<void(const std::vector<DeclPtr> &)> synth =
+        [&](const std::vector<DeclPtr> &list) {
+        for (const auto &d : list) {
+            if (!d) continue;
+            if (d->kind == Decl::CLASS || d->kind == Decl::STRUCT) {
+                bool hasExplicitCtor = false;
+                for (const auto &m : d->members)
+                    if (m && m->kind == Decl::FUNCTION && m->isCtor) { hasExplicitCtor = true; break; }
+                std::set<std::string> seen;
+                std::vector<WaitField> fields;
+                collectFields(*d, seen, fields);
+                bool needCtor = false;
+                for (const auto &f : fields)
+                    if (f.wait || f.def || f.unwait) { needCtor = true; break; }
+                if (needCtor && !hasExplicitCtor) {
+                    std::vector<WaitField> ordered;
+                    for (const auto &f : fields) if (f.wait && !f.def) ordered.push_back(f);
+                    for (const auto &f : fields) if (f.wait && f.def) ordered.push_back(f);
+                    auto ctor = std::make_shared<Decl>();
+                    ctor->kind = Decl::FUNCTION;
+                    ctor->isCtor = true;
+                    ctor->name = d->name;
+                    ctor->modifiers = {"public", "synthesized"};
+                    ctor->pos = d->pos;
+                    ctor->origin = d->origin;
+                    auto body = std::make_shared<Stmt>();
+                    body->kind = Stmt::BLOCK;
+                    body->origin = d->origin;
+                    for (const auto &f : ordered) {
+                        ctor->params.emplace_back(f.type, f.name);
+                        ctor->defaultArgs.push_back(f.def);
+                        // temp = constructor-only stack value: parameter only, not a member
+                        if (f.temp) continue;
+                        // this.<f> = <f>;
+                        auto tgt = Expr::make(Expr::MEMBER, ".", f.def ? f.def->pos : d->pos);
+                        tgt->origin = d->origin;
+                        auto self = Expr::make(Expr::THIS, "this", d->pos);
+                        self->origin = d->origin;
+                        tgt->base = self;
+                        tgt->members.push_back(f.name);
+                        auto val = Expr::make(Expr::IDENT, f.name, d->pos);
+                        val->origin = d->origin;
+                        auto asg = Expr::make(Expr::ASSIGN, "=", d->pos);
+                        asg->origin = d->origin;
+                        asg->target = tgt;
+                        asg->value = val;
+                        auto st = std::make_shared<Stmt>();
+                        st->kind = Stmt::EXPR_STMT;
+                        st->expr = asg;
+                        st->pos = d->pos;
+                        st->origin = d->origin;
+                        body->body.push_back(st);
+                    }
+                    // plain initialized fields: `this.<field> = <initExpr>;`
+                    for (const auto &f : fields) {
+                        if (f.wait || f.unwait || !f.def || f.temp) continue;
+                        auto tgt = Expr::make(Expr::MEMBER, ".", f.def->pos);
+                        tgt->base = Expr::make(Expr::THIS, "this", d->pos);
+                        tgt->base->origin = d->origin;
+                        tgt->members.push_back(f.name);
+                        tgt->origin = d->origin;
+                        auto asg = Expr::make(Expr::ASSIGN, "=", d->pos);
+                        asg->origin = d->origin;
+                        asg->target = tgt;
+                        asg->value = f.def;
+                        auto st = std::make_shared<Stmt>();
+                        st->kind = Stmt::EXPR_STMT;
+                        st->expr = asg;
+                        st->origin = d->origin;
+                        body->body.push_back(st);
+                    }
+                    // unwait fields: assign their initializer/default in ctor
+                    for (const auto &f : fields) {
+                        if (!f.unwait) continue;
+                        auto tgt = Expr::make(Expr::MEMBER, ".", d->pos);
+                        tgt->base = Expr::make(Expr::THIS, "this", d->pos);
+                        tgt->base->origin = d->origin;
+                        tgt->members.push_back(f.name);
+                        tgt->origin = d->origin;
+                        auto val = f.def ? f.def : Expr::make(Expr::INT_LIT, "0", d->pos);
+                        if (!f.def) val->origin = d->origin;
+                        auto asg = Expr::make(Expr::ASSIGN, "=", d->pos);
+                        asg->origin = d->origin;
+                        asg->target = tgt;
+                        asg->value = val;
+                        auto st = std::make_shared<Stmt>();
+                        st->kind = Stmt::EXPR_STMT;
+                        st->expr = asg;
+                        st->origin = d->origin;
+                        body->body.push_back(st);
+                    }
+                    ctor->body = body;
+                    d->members.push_back(ctor);
+                }
+            }
+            synth(d->members);
+            synth(d->nested);
+        }
+    };
+    synth(prog->decls);
+
     return prog;
 }
 
@@ -1729,6 +2098,15 @@ std::string exprStr(const Expr &e) {
         }
         case Expr::STR_LIT: return "\"" + e.text + "\"";
         case Expr::DICT_LIT: {
+            if (e.isInitList) {
+                std::string s = "{";
+                for (size_t i = 0; i < e.dictItems.size(); ++i) {
+                    if (i) s += ", ";
+                    s += "{" + exprStr(*e.dictItems[i].first) + ", " +
+                         exprStr(*e.dictItems[i].second) + "}";
+                }
+                return s + "}";
+            }
             std::string s = "{";
             for (size_t i = 0; i < e.dictItems.size(); ++i) {
                 if (i) s += ", ";
@@ -1737,6 +2115,14 @@ std::string exprStr(const Expr &e) {
             return s + "}";
         }
         case Expr::ARRAY_LIT: {
+            if (e.isInitList) {
+                std::string s = "{";
+                for (size_t i = 0; i < e.arrayItems.size(); ++i) {
+                    if (i) s += ", ";
+                    s += exprStr(*e.arrayItems[i]);
+                }
+                return s + "}";
+            }
             std::string s = "[";
             for (size_t i = 0; i < e.arrayItems.size(); ++i) {
                 if (i) s += ", ";
@@ -1765,6 +2151,7 @@ std::string exprStr(const Expr &e) {
                             : e.isArrow   ? "->"
                             : (op == "::") ? "::" : ".";
             for (const auto &m : e.members) s += std::string(sep) + m;
+            if (e.isCached) s += " [cached]";
             return s;
         }
         case Expr::INC_DEC: return e.isPrefix ? op + exprStr(*e.lhs) : exprStr(*e.lhs) + op;
@@ -1882,6 +2269,11 @@ void printStmt(std::ostream &os, const Stmt &s, int depth) {
             return;
         case Stmt::RAW:
             os << pad << s.raw << "\n"; return;
+        case Stmt::RAISE:
+            os << pad << "raise";
+            if (s.expr) { os << " "; printExpr(os, *s.expr); }
+            os << ";\n";
+            return;
         case Stmt::NATIVE_CODE:
             os << pad << "<" << s.nativeLang << "Code> " << s.nativeCode << "\n";
             return;
@@ -1907,6 +2299,7 @@ void printDecl(std::ostream &os, const Decl &d, int depth) {
         case Decl::FUNCTION: {
             os << pad << "func ";
             printMods(os, d);
+            if (d.isOverride) os << "override ";
             if (!d.ret.empty()) { os << d.ret.toString() << " "; }
             if (d.isCtor) { os << d.name << "(ctor)"; }
             else if (d.isDtor) { os << d.name << "(dtor)"; }
@@ -1918,8 +2311,10 @@ void printDecl(std::ostream &os, const Decl &d, int depth) {
             else os << pad << "  ; (declaration only)\n";
             return;
         }
-        case Decl::VARIABLE:
-            os << pad << "var " << d.ret.toString() << " " << d.name;
+        case Decl::VARIABLE: {
+            os << pad;
+            for (const auto &m : d.modifiers) if (m != "var" && m != "synthesized") os << m << " ";
+            os << d.ret.toString() << " " << d.name;
             if (d.initExpr) {
                 const Expr &init = *d.initExpr;
                 const bool isCallInit = (init.kind == Expr::CALL && init.callee
@@ -1929,8 +2324,27 @@ void printDecl(std::ostream &os, const Decl &d, int depth) {
             }
             os << "\n";
             return;
+        }
+        case Decl::OPERATOR:
+            os << pad;
+            for (const auto &m : d.modifiers) if (!m.empty()) os << m << " ";
+            os << d.ret.toString() << " fieldop " << d.operatorString;
+            printParams(os, d);
+            os << "\n";
+            if (d.body) printStmt(os, *d.body, depth + 1);
+            else os << pad << "  ; (declaration only)\n";
+            return;
         case Decl::CLASS:
+        case Decl::STRUCT:
             os << pad << (d.isStruct ? "struct " : "class ") << d.name;
+            if (!d.templateParams.empty()) {
+                os << "<";
+                for (size_t i = 0; i < d.templateParams.size(); ++i) {
+                    if (i) os << ", ";
+                    os << d.templateParams[i];
+                }
+                os << ">";
+            }
             if (!d.baseName.empty()) os << " : " << d.baseName;
             os << " {\n";
             for (const auto &m : d.members) printDecl(os, *m, depth + 1);

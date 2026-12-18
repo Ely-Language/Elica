@@ -78,7 +78,8 @@ bool EarleyParser::matches(const ::Elica::Lexer::Token &tok,
 std::optional<std::shared_ptr<ParseNode>> EarleyParser::parse(
     const std::vector<::Elica::Lexer::Token> &tokens,
     const Grammar &g,
-    size_t maxOps) {
+    size_t maxOps,
+    const std::filesystem::path &file) {
     const size_t n = tokens.size();
 
     struct EState {
@@ -215,20 +216,24 @@ std::optional<std::shared_ptr<ParseNode>> EarleyParser::parse(
     // debug: completed items at the last state
     (void)accept;
 
-    // Diagnostic on failure.
+    // Unified diagnostic on failure.
     size_t lastNonEmpty = 0;
     for (size_t i = 0; i <= n; ++i) {
         if (!chart[i].items.empty()) lastNonEmpty = i;
     }
-    std::cerr << "[Elica][PARSE][ERROR] failed: tokens=" << n
-              << ", last non-empty state=" << lastNonEmpty;
+    Core::Position pos;
+    std::string msg = "syntax error";
     if (lastNonEmpty < n) {
         const auto &tk = tokens[lastNonEmpty];
-        std::cerr << ", unexpected '" << tk.lexeme << "' ("
-                  << ::Elica::Lexer::tokenTypeName(tk) << ") at "
-                  << tk.position.line << ":" << tk.position.column;
+        pos = tk.position;
+        msg += ": unexpected '" + tk.lexeme + "' ("
+             + ::Elica::Lexer::tokenTypeName(tk) + ")";
+    } else {
+        msg += ": unexpected end of input";
     }
-    std::cerr << "\n";
+    Elica::Core::printDiagnostic(
+        Elica::Core::Diagnostic(Elica::Core::Diagnostic::ERROR, file,
+                                pos.line, msg, pos.column), std::cerr);
     return std::nullopt;
 }
 

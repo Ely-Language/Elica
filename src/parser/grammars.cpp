@@ -65,6 +65,7 @@ void addSharedExpressionRules(Grammar &g) {
 
     g.addRule("new_expr", {"new", "new_body"});
     g.addRule("new_body", {"type", "arr_suffix", "brace_init?"});
+    g.addRule("new_body", {"type", "(", "args", ")"});
     g.addRule("new_body", {"primary", "(", "args", ")"});
     g.addRule("new_body", {"primary", "brace_init"});
     g.addRule("new_body", {"id_path", "(", "args", ")"});
@@ -85,6 +86,21 @@ void addSharedExpressionRules(Grammar &g) {
     g.addRule("template_args", {"template_arg"});
     g.addRule("template_arg", {"type"});
     g.addRule("template_arg", {"num"});
+    // operator symbols (used by C++ operator and Ely fieldop)
+    g.addRule("op_sym", {"+"});   g.addRule("op_sym", {"-"});   g.addRule("op_sym", {"*"});
+    g.addRule("op_sym", {"/"});   g.addRule("op_sym", {"%"});
+    g.addRule("op_sym", {"=="});  g.addRule("op_sym", {"!="});
+    g.addRule("op_sym", {"<"});   g.addRule("op_sym", {">"});
+    g.addRule("op_sym", {"<="});  g.addRule("op_sym", {">="});
+    g.addRule("op_sym", {"&&"});  g.addRule("op_sym", {"||"});
+    g.addRule("op_sym", {"!"});   g.addRule("op_sym", {"&"});
+    g.addRule("op_sym", {"|"});   g.addRule("op_sym", {"^"});
+    g.addRule("op_sym", {"~"});   g.addRule("op_sym", {"<<"});
+    g.addRule("op_sym", {">>"});  g.addRule("op_sym", {"++"});
+    g.addRule("op_sym", {"--"});  g.addRule("op_sym", {"="});
+    g.addRule("op_sym", {"new"}); g.addRule("op_sym", {"delete"});
+    g.addRule("op_sym", {"(", ")"});
+    g.addRule("op_sym", {"[", "]"});
 
     g.addRule("primary", {"id"});
     g.addRule("primary", {"num"});
@@ -209,6 +225,9 @@ void addSharedStatementRules(Grammar &g) {
 
     // ---------------- statements ------------------------------------------
     g.addRule("stmt", {"var_decl"});
+    g.addRule("stmt", {"loc_var_decl"});
+    g.addRule("loc_var_decl", {"heap", "var_decl"});
+    g.addRule("loc_var_decl", {"stack", "var_decl"});
     g.addRule("stmt", {"expr_stmt"});
     g.addRule("stmt", {"block"});
     g.addRule("stmt", {"if_stmt"});
@@ -223,7 +242,6 @@ void addSharedStatementRules(Grammar &g) {
     g.addRule("stmt", {"goto_stmt"});
     g.addRule("stmt", {"label_stmt"});
     g.addRule("stmt", {"empty_stmt"});
-    g.addRule("stmt", {"try_stmt"});
     g.addRule("stmt", {"cpp_code"});
 
     g.addRule("expr_stmt", {"expr", ";"});
@@ -245,12 +263,6 @@ void addSharedStatementRules(Grammar &g) {
     g.addRule("stmt", {"case_label"});
     g.addRule("goto_stmt", {"goto", "id", ";"});
     g.addRule("label_stmt", {"id", ":", "stmt"});
-    g.addRule("try_stmt", {"try", "block", "catch_clause_list"});
-    g.addRule("catch_clause_list", {"catch_clause_list", "catch_clause"});
-    g.addRule("catch_clause_list", {"catch_clause"});
-    g.addRule("catch_clause", {"catch", "(", "c_param", ")", "block"});
-    g.addRule("catch_clause", {"catch", "(", "ellipsis_tok", ")", "block"});
-    g.addRule("ellipsis_tok", {"..."});
 
     g.addRule("for_init", {"var_decl"});
     g.addRule("for_init", {"expr", ";"});
@@ -305,6 +317,11 @@ void addSharedStatementRules(Grammar &g) {
     g.addRule("primary", {"dict_init"});
     g.addRule("primary", {"array_init"});
 
+    // No exceptions in Ely: `raise expr;` and `except` is a callable function.
+    g.addRule("stmt", {"raise_stmt"});
+    g.addRule("raise_stmt", {"raise", "expr_opt", ";"});
+    g.addRule("primary", {"except"});
+
     g.addRule("dict_init",  {"{", "dict_items", "}"});
     g.addRule("dict_items", {"dict_items", ",", "dict_item"});
     g.addRule("dict_items", {"dict_item"});
@@ -340,11 +357,13 @@ void addSharedStatementRules(Grammar &g) {
 
     g.addRule("ely_func_decl", {"ely_mods", "type", "func", "id", "ely_template_params", "(", "param_list", ")", "block"});
     g.addRule("ely_func_decl", {"ely_mods", "type", "func", "id", "ely_template_params", "(", "param_list", ")", ";"});
+    g.addRule("ely_func_decl", {"ely_mods", "type", "func", "id", "ely_template_params", "(", "param_list", ")", "const", "block"});
+    g.addRule("ely_func_decl", {"ely_mods", "type", "func", "id", "ely_template_params", "(", "param_list", ")", "const", ";"});
     
     g.addRule("ely_mods", {"ely_mods", "ely_mod"});
     g.addRule("ely_mods", {});
-    for (const char *m : {"public", "private", "mine", "static", "const", "sealed",
-        "abstract", "wait", "unwait", "stack", "heap", "copa", "nocopa"}) {
+    for (const char *m : {"public", "private", "protected", "static", "const", "sealed",
+        "abstract", "wait", "unwait", "stack", "temp", "heap", "copa", "nocopa"}) {
             g.addRule("ely_mod", {m});
         }
         
@@ -369,6 +388,10 @@ void addSharedStatementRules(Grammar &g) {
     g.addRule("ely_class_members", {});
     g.addRule("ely_class_member", {"ely_func_decl"});
     g.addRule("ely_class_member", {"ely_var_decl"});
+    g.addRule("ely_class_member", {"ely_fieldop_decl"});
+    // F3OPL operator: return type comes BEFORE `fieldop`
+    g.addRule("ely_fieldop_decl", {"ely_mods", "type", "fieldop", "op_sym", "(", "param_list", ")", "block"});
+    g.addRule("ely_fieldop_decl", {"ely_mods", "type", "fieldop", "op_sym", "(", "param_list", ")", ";"});
 
     g.addRule("struct_decl", {"ely_mods", "struct", "id", "{", "ely_var_decl_list", "}"});
     g.addRule("ely_var_decl_list", {"ely_var_decl_list", "ely_var_decl"});
@@ -436,6 +459,15 @@ void addSharedStatementRules(Grammar &g) {
     addSharedExpressionRules(g);
     addSharedStatementRules(g);
 
+    // C++ exceptions (try/catch) belong to C++ only; Ely uses raise/except.
+    g.addRule("stmt", {"try_stmt"});
+    g.addRule("try_stmt", {"try", "block", "catch_clause_list"});
+    g.addRule("catch_clause_list", {"catch_clause_list", "catch_clause"});
+    g.addRule("catch_clause_list", {"catch_clause"});
+    g.addRule("catch_clause", {"catch", "(", "c_param", ")", "block"});
+    g.addRule("catch_clause", {"catch", "(", "ellipsis_tok", ")", "block"});
+    g.addRule("ellipsis_tok", {"..."});
+
     g.addRule("type_word", {"::", "id_path"});
     g.addRule("primary", {"::", "id_path"});
 
@@ -476,21 +508,6 @@ void addSharedStatementRules(Grammar &g) {
                           "extern", "mutable", "volatile", "register", "constinit"}) {
         g.addRule("cpp_mod", {m});
     }
-
-    g.addRule("op_sym", {"+"});   g.addRule("op_sym", {"-"});
-    g.addRule("op_sym", {"*"});   g.addRule("op_sym", {"/"});
-    g.addRule("op_sym", {"%"});   g.addRule("op_sym", {"=="});
-    g.addRule("op_sym", {"!="});  g.addRule("op_sym", {"<"});
-    g.addRule("op_sym", {">"});   g.addRule("op_sym", {"<="});
-    g.addRule("op_sym", {">="});  g.addRule("op_sym", {"&&"});
-    g.addRule("op_sym", {"||"});  g.addRule("op_sym", {"!"});
-    g.addRule("op_sym", {"&"});   g.addRule("op_sym", {"|"});
-    g.addRule("op_sym", {"^"});   g.addRule("op_sym", {"~"});
-    g.addRule("op_sym", {"<<"});  g.addRule("op_sym", {">>"});
-    g.addRule("op_sym", {"++"});  g.addRule("op_sym", {"--"});
-    g.addRule("op_sym", {"="});   g.addRule("op_sym", {"new"});
-    g.addRule("op_sym", {"delete"}); g.addRule("op_sym", {"(", ")"});
-    g.addRule("op_sym", {"[", "]"});
 
     g.addRule("cv_qual", {"cv_qual", "cv"});
     g.addRule("cv_qual", {});

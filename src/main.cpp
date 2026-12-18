@@ -1,4 +1,4 @@
-﻿// Elica!
+// Elica!
 
 #include <iostream>
 #include <filesystem>
@@ -81,7 +81,9 @@ int version() {
 int checkFile(string &pathToFile) {
     fs::path filePath = pathToFile;
     if (!fs::exists(pathToFile)) {
-        cerr << "[Elica][ERROR]: File nor found!" << filePath << "\n";
+        Elica::Core::printDiagnostic(
+            Elica::Core::Diagnostic(Elica::Core::Diagnostic::ERROR, filePath, 0,
+                                    "file not found"), cerr);
         return 1;
     } 
 
@@ -92,14 +94,9 @@ int checkFile(string &pathToFile) {
     }
 
     for (size_t i = 0; i < errorList.size(); i++) {
-        cerr 
-        << "[Ely][ERROR][" 
-        << errorList[i].path << "]["
-        << errorList[i].position.line << ":"
-        << errorList[i].position.column << "]:" 
-        << errorList[i].message << "\n";
+        Elica::Core::printDiagnostic(errorList[i], cerr);
     }
-    return 0;
+    return errorList.empty() ? 0 : 1;
 }
 
 int dev(string &pathToFile) {
@@ -108,10 +105,11 @@ int dev(string &pathToFile) {
 
     // manager.json
     if (!project->loadConfig()) {
-        cerr << "[Elica][ERROR] Failed to load manager.json\n";
+        project->traceErrors();
         delete project;
         return 1;
     }
+    bool hadErrors = false;
 
     Elica::Core::ProjectConfig config = project->getConfig();
     cout << "Project: " << config.name << " v" << config.version << "\n";
@@ -123,7 +121,7 @@ int dev(string &pathToFile) {
     jumper.jumpAll();
 
     if (project->traceErrors() != 0) {
-        cerr << "[Elica][ERROR] Jump phase failed\n";
+        hadErrors = true;
         delete project;
         return 1;
     }
@@ -187,7 +185,7 @@ int dev(string &pathToFile) {
     const auto parseAndDump = [&](const std::vector<Elica::Lexer::Token> &tokens,
                                   Elica::Lexer::LexerLanguage lang,
                                   const std::string &rel) {
-        auto tree = Elica::Parsing::parseTokens(tokens, lang);
+        auto tree = Elica::Parsing::parseTokens(tokens, lang, rel);
         if (tree) {
             auto prog = Elica::Parsing::buildProgram(*tree, tokens, rel);
             Elica::Parsing::printProgram(*prog, cout);
@@ -199,7 +197,7 @@ int dev(string &pathToFile) {
     // Phase 2: preprocess + lex each Ely file, then parse into an AST.
     std::vector<std::shared_ptr<Elica::Parsing::Program>> elyPrograms;
     for (const auto &file : elyFiles) {
-        const auto rel = fs::relative(file, config.entry.parent_path());
+        const auto rel = fs::relative(file, fs::current_path());
         cout << "── " << rel << " ──\n";
 
         auto tokens = preprocessor->preprocess(file,
@@ -211,12 +209,29 @@ int dev(string &pathToFile) {
         // Collapse cCode/cppCode blocks into leaf nodes, then parse.
         vector<std::string> blockLangs;
         vector<Elica::Lexer::Token> clean = Elica::Parsing::collapseNativeBlocks(tokens, blockLangs);
-        shared_ptr<Elica::Parsing::Earley::ParseNode> tree = Elica::Parsing::parseTokens(clean, Elica::Lexer::LexerLanguage::ELY);
+        shared_ptr<Elica::Parsing::Earley::ParseNode> tree;
+        try {
+            tree = Elica::Parsing::parseTokens(clean, Elica::Lexer::LexerLanguage::ELY, rel.string());
+        } catch (const std::exception &e) {
+            hadErrors = true;
+            Elica::Core::printDiagnostic(
+                Elica::Core::Diagnostic(Elica::Core::Diagnostic::ERROR, rel, 0,
+                    std::string("parser internal error: ") + e.what()), cerr);
+        }
         if (tree) {
-            auto prog = Elica::Parsing::buildProgram(*tree, clean, rel.string());
-            elyPrograms.push_back(prog);
-            Elica::Parsing::printProgram(*prog, cout);
+            try {
+                auto prog = Elica::Parsing::buildProgram(*tree, clean, rel.string());
+                elyPrograms.push_back(prog);
+                Elica::Parsing::printProgram(*prog, cout);
+            } catch (const std::exception &e) {
+                hadErrors = true;
+                Elica::Core::printDiagnostic(
+                    Elica::Core::Diagnostic(Elica::Core::Diagnostic::ERROR,
+                        rel, 0, std::string("AST construction failed: ") + e.what()),
+                    cerr);
+            }
         } else {
+            hadErrors = true;
             cout << "  [PARSE FAILED: " << rel << "]\n";
         }
         cout << "\n";
@@ -226,30 +241,52 @@ int dev(string &pathToFile) {
     // preprocessing (C/C++ preprocessing is intentionally out of scope).
     std::vector<std::shared_ptr<Elica::Parsing::Program>> nativePrograms;
     const auto lexNative = [&](const fs::path &file, Elica::Lexer::LexerLanguage lang) {
-        const auto rel = fs::relative(file, config.entry.parent_path());
+        const auto rel = fs::relative(file, fs::current_path());
         cout << "── " << rel << " ["
              << (lang == Elica::Lexer::LexerLanguage::C ? "C" : "C++") << "] ──\n";
 
         string source = project->getRawFile(file);
-        Elica::Lexer::Lexer rawLexer(source, lang);
+        // Strip native preprocessor directives at source level (before lexing)
+        // so #define/#include/#ifdef lines, including backslash-continued ones,
+        // never reach the lexer/parser. Line/column layout is preserved.
+        std::vector<std::string> directives;
+        string cleanSource = Elica::Parsing::stripNativeDirectives(source, directives);
+        Elica::Lexer::Lexer rawLexer(cleanSource, lang);
+        rawLexer.setSourceFile(file);
         auto tokens = rawLexer.tokenize();
+        for (const auto &d : rawLexer.getDiagnostics()) project->pushError(d);
         printTokens(tokens);
         cout << "\n";
 
-        // Pull preprocessor directives out, then parse the rest.
-        std::vector<std::string> directives;
-        vector<Elica::Lexer::Token> clean = Elica::Parsing::extractDirectives(tokens, directives);
         if (!directives.empty()) {
             cout << "  directives:\n";
             for (const auto &d : directives) cout << "    " << d << "\n";
             cout << "\n";
         }
-        shared_ptr<Elica::Parsing::Earley::ParseNode> tree = Elica::Parsing::parseTokens(clean, lang);
+        shared_ptr<Elica::Parsing::Earley::ParseNode> tree;
+        try {
+            tree = Elica::Parsing::parseTokens(tokens, lang, file);
+        } catch (const std::exception &e) {
+            hadErrors = true;
+            Elica::Core::printDiagnostic(
+                Elica::Core::Diagnostic(Elica::Core::Diagnostic::ERROR, file, 0,
+                    std::string("parser internal error: ") + e.what()), cerr);
+        }
         if (tree) {
-            auto prog = Elica::Parsing::buildProgram(*tree, clean, rel.string());
-            nativePrograms.push_back(prog);
-            Elica::Parsing::printProgram(*prog, cout);
+            try {
+                auto prog = Elica::Parsing::buildProgram(*tree, tokens, rel.string());
+                Elica::Parsing::addNativeDefineDeclarations(*prog, directives);
+                nativePrograms.push_back(prog);
+                Elica::Parsing::printProgram(*prog, cout);
+            } catch (const std::exception &e) {
+                hadErrors = true;
+                Elica::Core::printDiagnostic(
+                    Elica::Core::Diagnostic(Elica::Core::Diagnostic::ERROR,
+                        rel, 0, std::string("AST construction failed: ") + e.what()),
+                    cerr);
+            }
         } else {
+            hadErrors = true;
             cout << "  [PARSE FAILED: " << rel << "]\n";
         }
         cout << "\n";
@@ -283,6 +320,7 @@ int dev(string &pathToFile) {
     if (!elyPrograms.empty() || !nativePrograms.empty()) {
         cout << "── SEMANTIC ANALYSIS ──\n";
         auto sem = Elica::Semantic::analyzeEly(elyPrograms, nativePrograms);
+        if (sem.errors != 0) hadErrors = true;
         Elica::Semantic::printAnalysis(sem, cout);
         cout << "\n";
     }
@@ -298,12 +336,12 @@ int dev(string &pathToFile) {
     }
 
     if (project->traceErrors() != 0) {
-        cerr << "[Elica][ERROR] Preprocess/lex phase had errors\n";
+        hadErrors = true;
     }
 
     delete preprocessor;
     delete project;
-    return 0;
+    return hadErrors ? 1 : 0;
 }
 
 int main(int argc, char* argv[]) {

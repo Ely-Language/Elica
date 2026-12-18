@@ -60,7 +60,7 @@ std::string trimCopy(const std::string &s) {
 const std::unordered_set<std::string> &nonTypeKeywords() {
     static const std::unordered_set<std::string> s = {
         "func", "class", "struct",
-        "public", "private", "mine", "static",
+        "public", "private", "protected", "static",
         "copa", "const", "nocopa", "sealed", "abstract",
         "wait", "unwait", "stack", "heap",
         "if", "else", "while", "for", "return",

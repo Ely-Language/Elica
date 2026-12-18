@@ -92,6 +92,8 @@ struct Expr {
     bool isPrefix = true;                      // ++/-- prefix or postfix
     bool isArrow  = false;                     // a->b vs a.b
     bool isSafeNav = false;                    // a?.b
+    bool isInitList = false;                   // dict/array lowered to C++ init-list
+    mutable bool isCached = false;             // repeated dict member/method access
 
     // new / sizeof
     TypeRef newType;                           // `new Foo(...)` / `sizeof(int)`
@@ -120,7 +122,7 @@ struct Stmt {
     enum Kind {
         BLOCK, EXPR_STMT, VAR_DECL, IF, WHILE, FOR, FOR_IN,
         RETURN, BREAK, CONTINUE, EMPTY, NATIVE_CODE,
-        DO, SWITCH, GOTO, LABEL, RAW
+        DO, SWITCH, GOTO, LABEL, RAW, RAISE
     } kind;
     ::Elica::Core::Position pos;
     ::Elica::Parsing::Origin origin;
@@ -137,6 +139,7 @@ struct Stmt {
     // var decl
     TypeRef type;
     std::string name;
+    std::string storage;          // explicit location: "stack" | "heap" (local decl)
     std::shared_ptr<Expr> initExpr;
 
     // native code (cppCode/cCode blocks) — raw text kept for later stages
@@ -155,7 +158,7 @@ struct Stmt {
 struct Decl {
     enum Kind {
         FUNCTION, VARIABLE, CLASS, STRUCT, NAMESPACE, TYPEDEF, ENUM,
-        USING, INCLUDE, TEMPLATE, EXTERN_BLOCK, ALIAS
+        USING, INCLUDE, TEMPLATE, EXTERN_BLOCK, ALIAS, OPERATOR
     } kind;
     ::Elica::Core::Position pos;
     ::Elica::Parsing::Origin origin;
@@ -163,6 +166,8 @@ struct Decl {
 
     // variable
     ExprPtr initExpr;
+    // native preprocessor macro body (kept as raw text; NEVER expanded in Ely)
+    std::string macroBody;
 
     // function
     TypeRef ret;
@@ -171,6 +176,7 @@ struct Decl {
     std::vector<std::string> modifiers;                    // public/static/const/...
     std::shared_ptr<Stmt> body;                            // nullptr => declaration only
     bool isCtor = false, isDtor = false, isOperator = false;
+    bool isOverride = false;                              // auto-detected base match
     std::string operatorString;
     bool isElyFuncStyle = false;
 

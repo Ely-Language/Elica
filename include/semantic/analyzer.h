@@ -47,14 +47,50 @@ struct SymbolInfo {
     std::string ret;                  // func: return type
     bool outer = false;               // symbol visible from other files (module)
     bool native = false;              // defined in C/C++ (same code space)
+    std::vector<std::string> templateParams; // generic params (T, U, ...)
+    size_t minParams = 0;             // params without defaults (arity floor)
+    std::vector<std::string> modifiers; // wait/unwait/temp/stack/heap/static/...
+    bool isWait = false, isUnwait = false, isTemp = false;
+    bool isStack = false, isHeap = false, isStaticStorage = false;
+    bool isOverride = false;          // derived method overrides a base method
+    std::string storage;              // "stack" | "heap" | "static" | "temp" | "any"
+    bool unique = true;               // no aliases/address taken (for free/delete)
+    bool addressTaken = false;
+    bool gcManaged = false;           // value is a GC-heap allocation (`new`)
+    int gcToken = 0;                  // allocation identity (for UAF invalidation)
+    bool freed = false;               // heap token invalidated by free/delete
+    bool moved = false;               // stack value moved into a heap variable
+    bool pointsToStack = false;       // pointer/reference holds address of a local
+    bool hasInitializer = false;      // class field has an initializer expression
+    bool isConst = false;
+    bool isAbstract = false;
 };
 
-struct Diagnostic {
-    enum Level { INFO, WARN, ERROR } level;
+struct FunctionEffects {
+    std::string name;
     std::string file;
     size_t line = 0;
-    std::string message;
+    bool readsGlobals = false;
+    bool writesGlobals = false;
+    bool hasIO = false;
+    bool hasRaise = false;
+    bool hasNative = false;
+    std::vector<std::string> calls;
 };
+
+struct CallEdge {
+    std::string caller;
+    std::string callee;
+};
+
+struct FieldOpInfo {
+    std::string className;
+    std::string op;
+    std::string ret;
+    std::vector<std::string> params;
+};
+
+using Diagnostic = ::Elica::Core::Diagnostic;
 
 // One smart type conversion recorded during analysis: the code generator can
 // emit its own conversion (numeric promotion, upcast along the inheritance
@@ -82,6 +118,10 @@ struct AnalysisResult {
     std::vector<Diagnostic> diagnostics;
     std::vector<TypeConversion> conversions;
     std::vector<InheritanceInfo> inheritance;   // precomputed lineages
+    std::vector<FieldOpInfo> fieldOps;          // F3OPL operator table
+    std::vector<FunctionEffects> functionEffects; // side-effects for codegen
+    std::vector<CallEdge> callGraph;              // Ely call graph
+    size_t cachedAccesses = 0;                    // dict member accesses marked cached
     // resolved variable types for the codegen cache: name -> canonical type
     // (last winning decl wins; locals are file-qualified: "file::name")
     std::vector<std::pair<std::string, std::string>> variableTypes;

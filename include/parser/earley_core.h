@@ -16,6 +16,7 @@
 // wins (collapsed shared packed forest), which keeps expression ambiguity
 // from exploding while still producing deterministic parse trees.
 
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -74,7 +75,8 @@ public:
     std::optional<std::shared_ptr<ParseNode>> parse(
         const std::vector<::Elica::Lexer::Token> &tokens,
         const Grammar &g,
-        size_t maxOps = 4'000'000);
+        size_t maxOps = 4'000'000,
+        const std::filesystem::path &file = {});
 
 private:
     struct Item {

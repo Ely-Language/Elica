@@ -176,6 +176,9 @@ void Jumper::scanIncludes(const string &masked, const fs::path &fromFile) {
                 handleInclude(masked.substr(p + 1, end - p - 1), fromFile);
                 pos = end + 1;
                 continue;
+            } else {
+                project.pushError(::Elica::Core::Error(0, 0, fromFile,
+                    "malformed #include: missing closing '\"'"));
             }
         }
 
@@ -208,10 +211,16 @@ void Jumper::scanIncludes(const string &masked, const fs::path &fromFile) {
                     if (!sys.empty()) {
                         project.addExternalInclude(sys);
                         project.getExternalIndex().indexHeader(sys);
+                    } else {
+                        project.pushError(::Elica::Core::Error(0, 0, fromFile,
+                            "Cannot resolve system include: <" + target + ">"));
                     }
                 }
                 pos = end + 1;
                 continue;
+            } else {
+                project.pushError(::Elica::Core::Error(0, 0, fromFile,
+                    "malformed #include: missing closing '>'"));
             }
         }
 
@@ -244,7 +253,11 @@ void Jumper::scanUsings(const string &masked, const fs::path &fromFile) {
 // ---------------------------------------------------------------
 
 bool Jumper::handleInclude(const string &target, const fs::path &fromFile) {
-    if (target.empty()) return false;
+    if (target.empty()) {
+        project.pushError(::Elica::Core::Error(0, 0, fromFile,
+            "Empty #include target"));
+        return false;
+    }
 
     // 1. relative to current file
     fs::path candidate = fromFile.parent_path() / target;
@@ -259,7 +272,11 @@ bool Jumper::handleInclude(const string &target, const fs::path &fromFile) {
         }
     }
 
-    if (!fs::is_regular_file(candidate)) return false;
+    if (!fs::is_regular_file(candidate)) {
+        project.pushError(::Elica::Core::Error(0, 0, fromFile,
+            "#include target is not a regular file: \"" + target + "\""));
+        return false;
+    }
     return addFileIfNew(candidate);
 }
 
@@ -300,12 +317,23 @@ bool Jumper::handleUsing(const string &target, const fs::path &fromFile) {
         if (fs::is_directory(candidate)) {
             return loadModuleFiles(candidate, "", fromFile);
         }
+        project.pushError(::Elica::Core::Error(0, 0, fromFile,
+            "using path is not a file or directory: \"" + path + "\""));
         return false;
     }
 
     // using module;  |  using module.submodule;
     const auto parts = splitDots(target);
-    if (parts.empty()) return false;
+    if (parts.empty()) {
+        project.pushError(::Elica::Core::Error(0, 0, fromFile,
+            "Malformed using target: '" + target + "'"));
+        return false;
+    }
+    if (parts.size() > 2) {
+        project.pushError(::Elica::Core::Error(0, 0, fromFile,
+            "using target has too many components: '" + target + "'"));
+        return false;
+    }
 
     const string &moduleName = parts[0];
     const string subKey = (parts.size() > 1) ? parts[1] : "";
@@ -356,41 +384,79 @@ bool Jumper::loadModuleFiles(const fs::path &moduleDir,
                                const string &subKey,
                                const fs::path &fromFile) {
     const fs::path manifest = moduleDir / "module.json";
-    if (!fs::exists(manifest)) {
-        project.pushError(::Elica::Core::Error(0, 0, fromFile,
-            "module.json missing in " + moduleDir.string()));
+    std::error_code ec;
+    if (!fs::exists(manifest, ec) || !fs::is_regular_file(manifest, ec)) {
+        project.pushError(::Elica::Core::Error(0, 0, manifest,
+            "module.json missing or not a regular file in " + moduleDir.string()));
         return false;
     }
 
     try {
         ifstream in(manifest);
+        if (!in.is_open()) {
+            project.pushError(::Elica::Core::Error(0, 0, manifest,
+                "cannot open module.json for reading"));
+            return false;
+        }
         nlohmann::json j;
         in >> j;
+        if (!j.is_object()) {
+            project.pushError(::Elica::Core::Error(0, 0, manifest,
+                "module.json must contain a JSON object"));
+            return false;
+        }
 
         vector<string> filesToAdd;
 
+        auto addEntry = [&](const nlohmann::json &v) -> bool {
+            if (v.is_string()) {
+                if (v.get<string>().empty()) return false;
+                filesToAdd.push_back(v.get<string>());
+                return true;
+            }
+            if (v.is_array()) {
+                for (const auto &s : v) {
+                    if (!s.is_string() || s.get<string>().empty()) return false;
+                    filesToAdd.push_back(s.get<string>());
+                }
+                return true;
+            }
+            return false;
+        };
+
         // Legacy shape: { "sources": [...], ... }
-        if (j.contains("sources") && j["sources"].is_array()) {
-            for (const auto &s : j["sources"]) {
-                filesToAdd.push_back(s.get<string>());
+        if (j.contains("sources")) {
+            if (!addEntry(j["sources"])) {
+                project.pushError(::Elica::Core::Error(0, 0, manifest,
+                    "\"sources\" must be a string or array of non-empty strings"));
+                return false;
             }
         }
 
         // desdoc shape: named keys + "*"
         if (!subKey.empty()) {
-            if (j.contains(subKey)) {
-                const auto &v = j[subKey];
-                if (v.is_string()) filesToAdd.push_back(v.get<string>());
-                else if (v.is_array()) {
-                    for (const auto &s : v) filesToAdd.push_back(s.get<string>());
-                }
+            if (!j.contains(subKey)) {
+                project.pushError(::Elica::Core::Error(0, 0, manifest,
+                    "module.json has no entry for \"" + subKey + "\""));
+                return false;
+            }
+            if (!addEntry(j[subKey])) {
+                project.pushError(::Elica::Core::Error(0, 0, manifest,
+                    "entry \"" + subKey + "\" must be a string or array of non-empty strings"));
+                return false;
             }
         } else {
-            if (j.contains("*") && j["*"].is_array()) {
-                for (const auto &s : j["*"]) filesToAdd.push_back(s.get<string>());
+            if (j.contains("*")) {
+                if (!j["*"].is_array() || !addEntry(j["*"])) {
+                    project.pushError(::Elica::Core::Error(0, 0, manifest,
+                        "\"*\" must be an array of non-empty strings"));
+                    return false;
+                }
             } else if (filesToAdd.empty()) {
                 // Fallback: every .elyc / .ely in the module directory.
-                for (const auto &entry : fs::directory_iterator(moduleDir)) {
+                for (const auto &entry : fs::directory_iterator(moduleDir, ec)) {
+                    if (ec) break;
+                    if (!entry.is_regular_file(ec)) continue;
                     const auto ext = entry.path().extension().string();
                     if (ext == ".elyc" || ext == ".ely") {
                         filesToAdd.push_back(entry.path().filename().string());
@@ -399,21 +465,38 @@ bool Jumper::loadModuleFiles(const fs::path &moduleDir,
             }
         }
 
+        if (filesToAdd.empty()) {
+            project.pushError(::Elica::Core::Error(0, 0, manifest,
+                "module.json resolves no source files for " +
+                (subKey.empty() ? string("*") : ("\"" + subKey + "\""))));
+            return false;
+        }
+
         bool ok = false;
         for (const auto &fname : filesToAdd) {
-            const fs::path full = moduleDir / fname;
-            if (fs::exists(full)) {
+            const fs::path full = (moduleDir / fname).lexically_normal();
+            const fs::path rel = fs::relative(full, moduleDir.lexically_normal(), ec);
+            if (ec || (!rel.empty() && *rel.begin() == "..")) {
+                project.pushError(::Elica::Core::Error(0, 0, manifest,
+                    "module file escapes module directory: " + fname));
+                continue;
+            }
+            if (fs::exists(full, ec) && fs::is_regular_file(full, ec)) {
                 addFileIfNew(full);
                 ok = true;
             } else {
                 project.pushError(::Elica::Core::Error(0, 0, manifest,
-                    "Module file not found: " + fname));
+                    "Module file not found or not a regular file: " + fname));
             }
         }
         return ok;
-    } catch (const std::exception &e) {
+    } catch (const nlohmann::json::exception &e) {
         project.pushError(::Elica::Core::Error(0, 0, manifest,
             string("Failed to parse module.json: ") + e.what()));
+        return false;
+    } catch (const std::exception &e) {
+        project.pushError(::Elica::Core::Error(0, 0, manifest,
+            string("Failed to load module.json: ") + e.what()));
         return false;
     }
 }
@@ -423,9 +506,15 @@ bool Jumper::loadModuleFiles(const fs::path &moduleDir,
 // ---------------------------------------------------------------
 
 bool Jumper::jumpFrom(const fs::path &entry) {
-    if (!fs::exists(entry)) {
+    std::error_code e;
+    if (!fs::exists(entry, e)) {
         project.pushError(::Elica::Core::Error(0, 0, entry,
             "Entry file not found"));
+        return false;
+    }
+    if (!fs::is_regular_file(entry, e)) {
+        project.pushError(::Elica::Core::Error(0, 0, entry,
+            "Entry path is not a regular file"));
         return false;
     }
     std::error_code ec;

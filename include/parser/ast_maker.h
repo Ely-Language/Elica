@@ -32,6 +32,18 @@ std::vector<::Elica::Lexer::Token> extractDirectives(
     const std::vector<::Elica::Lexer::Token> &tokens,
     std::vector<std::string> &directives);
 
+// Native C/C++: strip preprocessor directive lines (including `\`-continued
+// logical lines) from the source text, preserving line/column layout, and
+// return the collected directives (logical lines).
+std::string stripNativeDirectives(const std::string &source,
+                                  std::vector<std::string> &directives);
+
+// Native C/C++: turn simple object-like `#define NAME literal` directives into
+// constant declarations in the AST (so later Ely/native code sees them as
+// declared values instead of unknown identifiers).
+void addNativeDefineDeclarations(::Elica::Parsing::Program &program,
+                                 const std::vector<std::string> &directives);
+
 // Removes END_OF_FILE from the stream. EarleyParser::parse requires it
 // (see earley_core.h), but Lexer::tokenize() always emits it. This is a
 // production preprocessing step — call it before parseTokens.
@@ -47,7 +59,8 @@ std::vector<::Elica::Lexer::Token> stripEof(
 // Parses `tokens` with the grammar of `lang`. Returns nullptr on failure.
 std::shared_ptr<::Elica::Parsing::Earley::ParseNode> parseTokens(
     const std::vector<::Elica::Lexer::Token> &tokens,
-    ::Elica::Lexer::LexerLanguage lang);
+    ::Elica::Lexer::LexerLanguage lang,
+    const std::filesystem::path &file = {});
 
 // Project-level step, runs AFTER all per-file buildProgram calls.
 // Extracts every top-level `var x = init` from every Ely program, lowers

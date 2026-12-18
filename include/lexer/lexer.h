@@ -19,6 +19,8 @@ private:
     size_t line = 1;
     size_t column = 1;
     LexerLanguage language;
+    fs::path sourceFile;
+    std::vector<Core::Diagnostic> diagnostics;
 
     // get current symbol
     char peek() const;
@@ -56,7 +58,10 @@ public:
     inline void setfull(std::string src, LexerLanguage lang) {
         this->source=src; this->language=lang;
         this->pos=0; this->line=1; this->column=1;
+        this->diagnostics.clear();
     }
+    void setSourceFile(fs::path file) { this->sourceFile = std::move(file); }
+    const std::vector<Core::Diagnostic> &getDiagnostics() const { return diagnostics; }
     // tokenizes the current file
     std::vector<Token> tokenize();
 };

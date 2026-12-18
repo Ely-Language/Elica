@@ -557,7 +557,10 @@ vector<Elica::Lexer::Token> Preprocessor::preprocess(
     string expanded = expandTextMacros(source, filePath);
 
     lexer.setfull(expanded, lang);
-    return lexer.tokenize();
+    lexer.setSourceFile(filePath);
+    auto tokens = lexer.tokenize();
+    for (const auto &d : lexer.getDiagnostics()) project->pushError(d);
+    return tokens;
 }
 
 vector<Elica::Lexer::Token> Preprocessor::process(

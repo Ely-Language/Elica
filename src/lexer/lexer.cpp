@@ -39,10 +39,10 @@ std::string tokenTypeName(const Token &token) {
             E(KW_NOISED) E(KW_STR) E(KW_ATOM) E(KW_CHAR) E(KW_BOOL)
             E(KW_VOID) E(KW_SENTINEL) E(KW_ANY) E(KW_FUNC) E(KW_CLASS)
             E(KW_STRUCT) E(KW_cCode) E(KW_cppCode) E(KW_NAMESPACE) E(KW_PUBLIC)
-            E(KW_PRIVATE) E(KW_MINE) E(KW_STATIC) E(KW_COPA) E(KW_CONST)
-            E(KW_NOCOPA) E(KW_SEALED) E(KW_ABSTRACT) E(KW_WAIT)
+            E(KW_PRIVATE) E(KW_PROTECTED) E(KW_STATIC) E(KW_COPA) E(KW_TEMP) 
+            E(KW_CONST) E(KW_NOCOPA) E(KW_SEALED) E(KW_ABSTRACT) E(KW_WAIT)
             E(KW_UNWAIT) E(KW_STACK) E(KW_HEAP) E(KW_IF) E(KW_ELSE)
-            E(KW_WHILE) E(KW_FOR) E(KW_RETURN) E(KW_TRY) E(KW_RAISE)
+            E(KW_WHILE) E(KW_FOR) E(KW_RETURN) E(KW_TRY) E(KW_RAISE) E(KW_FIELDOP)
             E(KW_EXCEPT) E(KW_BREAK) E(KW_CONTINUE) E(KW_USING)
             E(KW_TRUE) E(KW_FALSE) E(KW_IS) E(KW_IN) E(KW_LAMBDA)
             E(KW_NOT) E(KW_THIS)
@@ -150,13 +150,21 @@ void Lexer::skipWhitespaceAndComments() {
             while (!isAtEnd()  && peek() != '\n') advance();
         } else if (c == '/'  && pos + 1 < source.size()  && source[pos + 1] == '*') {
             // Многострочный комментарий /* ... */
+            const ::Elica::Core::Position startPos(line, column);
             advance(); advance();
+            bool closed = false;
             while (!isAtEnd()) {
                 if (peek() == '*'  && pos + 1 < source.size()  && source[pos + 1] == '/') {
                     advance(); advance();
+                    closed = true;
                     break;
                 }
                 advance();
+            }
+            if (!closed) {
+                diagnostics.emplace_back(Core::Diagnostic::ERROR, sourceFile,
+                    startPos.line, "unterminated block comment", startPos.column);
+                break;
             }
         } else {
             break;
@@ -189,6 +197,7 @@ const unordered_map<string, TokenType> &Lexer::getElyKeywords() {
 
         // Def
         {"func", static_cast<TokenType>(ElyToken::KW_FUNC)},
+    {"fieldop", static_cast<TokenType>(ElyToken::KW_FIELDOP)},
         {"class", static_cast<TokenType>(ElyToken::KW_CLASS)},
         {"struct", static_cast<TokenType>(ElyToken::KW_STRUCT)},
         {"cCode", static_cast<TokenType>(ElyToken::KW_cCode)},
@@ -198,8 +207,9 @@ const unordered_map<string, TokenType> &Lexer::getElyKeywords() {
         // Modifiers
         {"public", static_cast<TokenType>(ElyToken::KW_PUBLIC)},
         {"private", static_cast<TokenType>(ElyToken::KW_PRIVATE)},
-        {"mine", static_cast<TokenType>(ElyToken::KW_MINE)},
+        {"protected", static_cast<TokenType>(ElyToken::KW_PROTECTED)},
         {"static", static_cast<TokenType>(ElyToken::KW_STATIC)},
+        {"temp", static_cast<TokenType>(ElyToken::KW_TEMP)},
         {"copa", static_cast<TokenType>(ElyToken::KW_COPA)},
         {"const", static_cast<TokenType>(ElyToken::KW_CONST)},
         {"nocopa", static_cast<TokenType>(ElyToken::KW_NOCOPA)},
@@ -534,17 +544,23 @@ Token Lexer::scanString() {
         }
         if (!isAtEnd() && peek() == '(') advance();
         string lexeme;
+        bool closed = false;
         while (!isAtEnd()) {
             const bool close =
                 (peek() == ')' && pos + 1 + delim.size() < source.size()
                  && source.compare(pos + 1, delim.size(), delim) == 0
                  && source[pos + 1 + delim.size()] == '"');
-            if (close) break;
+            if (close) { closed = true; break; }
             lexeme += advance();
         }
-        if (!isAtEnd()) advance();                       // )
-        for (size_t i = 0; i < delim.size() && !isAtEnd(); ++i) advance();
-        if (!isAtEnd()) advance();                       // "
+        if (closed) {
+            advance();                                   // )
+            for (size_t i = 0; i < delim.size() && !isAtEnd(); ++i) advance();
+            if (!isAtEnd()) advance();                   // "
+        } else {
+            diagnostics.emplace_back(Core::Diagnostic::ERROR, sourceFile,
+                startPos.line, "unterminated raw string literal", startPos.column);
+        }
         return Token(TokenVariant(CommonToken::STR_LITERAL), lexeme, startPos);
     }
 
@@ -567,6 +583,7 @@ Token Lexer::scanString() {
     if (peek() == '\'') {
         advance();
         string lexeme;
+        bool closed = false;
         while (!isAtEnd() && peek() != '\'') {
             if (peek() == '\\') {            // escape: \n, \x41, \' ...
                 lexeme += advance();
@@ -575,7 +592,11 @@ Token Lexer::scanString() {
                 lexeme += advance();
             }
         }
-        if (!isAtEnd()) advance();           // closing '
+        if (!isAtEnd()) { advance(); closed = true; }   // closing '
+        if (!closed) {
+            diagnostics.emplace_back(Core::Diagnostic::ERROR, sourceFile,
+                startPos.line, "unterminated character literal", startPos.column);
+        }
         return Token(TokenVariant(CommonToken::CHAR_LITERAL), lexeme, startPos);
     }
 
@@ -599,24 +620,36 @@ Token Lexer::scanString() {
     string lexeme = "";
 
     if (isMultiline) {
+        bool closed = false;
         while (!isAtEnd()) {
             if (peek() == '"'  && pos + 2 < source.size()
                 && source[pos + 1] == '"'  && source[pos + 2] == '"') {
+                closed = true;
                 break;
             }
             advance();
         }
         lexeme = source.substr(contentStart, pos - contentStart);
-        advance(); advance(); advance();
+        if (closed) { advance(); advance(); advance(); }
+        else {
+            diagnostics.emplace_back(Core::Diagnostic::ERROR, sourceFile,
+                startPos.line, "unterminated multiline string literal", startPos.column);
+        }
     } else {
+        bool closed = false;
         while (!isAtEnd()  && peek() != '"') {
             if (peek() == '\\') {
                 advance();
+                if (isAtEnd()) break;
             }
             advance();
         }
         lexeme = source.substr(contentStart, pos - contentStart);
-        if (!isAtEnd()) advance();
+        if (!isAtEnd()) { advance(); closed = true; }
+        if (!closed) {
+            diagnostics.emplace_back(Core::Diagnostic::ERROR, sourceFile,
+                startPos.line, "unterminated string literal", startPos.column);
+        }
     }
 
     CommonToken tokenType;
@@ -705,8 +738,9 @@ bool Lexer::scanCodeBlock(LexerLanguage blockLang, std::vector<Token> &out) {
     }
 
     if (depth != 0) {
-        cerr << "[Elica][LEXER ERROR] Unbalanced cCode/cppCode block at "
-             << bracePos.line << ":" << bracePos.column << "\n";
+        diagnostics.emplace_back(Core::Diagnostic::ERROR, sourceFile,
+                                 bracePos.line, "unbalanced cCode/cppCode block",
+                                 bracePos.column);
         return true;
     }
 
@@ -888,7 +922,10 @@ vector<Token> Lexer::tokenize() {
             case '{': tokens.emplace_back(TokenVariant(CommonToken::LBRACE), "{", currentPos); break;
             case '}': tokens.emplace_back(TokenVariant(CommonToken::RBRACE), "}", currentPos); break;
             default:
-                cerr << "[Elica][LEXER ERROR] Unexpected character '" << c << "' at line " << currentPos.line << "\n";
+                diagnostics.emplace_back(Core::Diagnostic::ERROR, sourceFile,
+                                         currentPos.line,
+                                         std::string("unexpected character '") + c + "'",
+                                         currentPos.column);
                 break;
         }
     }
