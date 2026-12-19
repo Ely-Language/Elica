@@ -1,7 +1,8 @@
 .vscode
-bin
-build
-tests
+bin/
+build/
+tests/
+runtime/
 
 desdoc.md
 
