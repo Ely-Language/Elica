@@ -6,6 +6,7 @@
 #include <vector>
 #include <filesystem>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <fstream>
 #include <iostream>
@@ -34,6 +35,35 @@ class StructMacro;
 
 namespace Elica::Core {
 
+// Language standards declared by the project (manager.json "language").
+struct LanguageConfig {
+    std::string c = "17";
+    std::string cpp = "20";
+};
+
+// Toolchain (manager.json "compiler"): used for stdlib include resolution.
+struct CompilerConfig {
+    std::string path = "g++";
+    std::string type = "g++"; // "g++" / "gcc" / "clang++"
+};
+
+// Build target from manager.json:
+//   "target": "windows-x64",                 // optional default; "native" = host
+//   "targets": {
+//       "windows-x64": { "os":"windows", "arch":"x86_64",
+//                        "triple":"x86_64-w64-mingw32", "compiler":"g++",
+//                        "libPrefix":"", "libSuffix":".dll" }
+//   }
+struct TargetConfig {
+    std::string name;
+    std::string os;
+    std::string arch;
+    std::string triple;
+    std::string compiler;
+    std::string libPrefix;
+    std::string libSuffix;
+};
+
 // Configuration
 struct ProjectConfig {
     std::string name;
@@ -41,9 +71,24 @@ struct ProjectConfig {
     fs::path entry;
     std::unordered_map<std::string, int> settings;
 
-    // Toolchain (manager.json "compiler"): used for stdlib include resolution.
-    std::string compilerPath;   // "g++"
-    std::string compilerType;    // "g++" / "gcc" / "clang++"
+    // Structured manager.json groups.
+    LanguageConfig language;
+    CompilerConfig compiler;
+
+    // Compatibility mirrors for existing call sites. Kept in sync with
+    // language/compiler by loadConfig().
+    std::string compilerPath;   // == compiler.path
+    std::string compilerType;   // == compiler.type
+    std::string cVersion;       // == language.c
+    std::string cppVersion;     // == language.cpp
+
+    // Package requirements from manager.json "requirements":
+    // e.g. {"file": "", "json": "1.0.0"}. Values are version specs (empty = any).
+    std::vector<std::pair<std::string, std::string>> requirements;
+
+    // Build targets and optional default target ("native" / empty = host).
+    std::string target;
+    std::map<std::string, TargetConfig> targets;
 };
 
 struct ModuleInfo {
