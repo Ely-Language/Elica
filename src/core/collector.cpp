@@ -80,10 +80,40 @@ bool Project::loadConfig() {
             return false;
         }
 
-        // optional toolchain info, e.g.
+        // Structured configuration groups:
+        //   "language": { "c": "17", "cpp": "20" }
         //   "compiler": { "path": "g++", "type": "g++" }
-        this->config.compilerPath = "g++";
-        this->config.compilerType = "g++";
+        this->config.language = LanguageConfig{};
+        this->config.compiler = CompilerConfig{};
+        this->config.requirements.clear();
+        this->config.target.clear();
+        this->config.targets.clear();
+
+        auto readVersion = [&](const nlohmann::json &obj, const char *key,
+                               std::string &out, const std::string &label,
+                               bool &seen) -> bool {
+            if (!obj.contains(key)) return true;
+            const auto &v = obj[key];
+            if (v.is_string()) {
+                if (v.get<string>().empty()) {
+                    projectError(*this, managerPath,
+                                 "\"" + label + "\" must not be empty");
+                    return false;
+                }
+                out = v.get<string>();
+                seen = true;
+                return true;
+            }
+            if (v.is_number_integer() || v.is_number_unsigned()) {
+                out = std::to_string(v.get<long long>());
+                seen = true;
+                return true;
+            }
+            projectError(*this, managerPath,
+                         "\"" + label + "\" must be a string or an integer");
+            return false;
+        };
+
         if (j.contains("compiler")) {
             if (!j["compiler"].is_object()) {
                 projectError(*this, managerPath, "\"compiler\" must be an object");
@@ -99,8 +129,142 @@ bool Project::loadConfig() {
                     return false;
                 }
             }
-            if (c.contains("path")) this->config.compilerPath = c["path"].get<string>();
-            if (c.contains("type")) this->config.compilerType = c["type"].get<string>();
+            if (c.contains("path")) this->config.compiler.path = c["path"].get<string>();
+            if (c.contains("type")) this->config.compiler.type = c["type"].get<string>();
+        }
+
+        // Canonical `language` object (preferred).
+        bool langC = false, langCpp = false;
+        if (j.contains("language")) {
+            if (!j["language"].is_object()) {
+                projectError(*this, managerPath, "\"language\" must be an object");
+                return false;
+            }
+            const auto &lang = j["language"];
+            if (!readVersion(lang, "c", this->config.language.c, "language.c", langC))
+                return false;
+            if (!readVersion(lang, "cpp", this->config.language.cpp, "language.cpp", langCpp))
+                return false;
+            // tolerate old key names inside the group
+            if (!langC && !readVersion(lang, "cVersion", this->config.language.c,
+                                       "language.cVersion", langC))
+                return false;
+            if (!langCpp && !readVersion(lang, "cppVersion", this->config.language.cpp,
+                                         "language.cppVersion", langCpp))
+                return false;
+        }
+        // Legacy flat fields.
+        if (!langC) {
+            if (j.contains("cVersion") &&
+                !readVersion(j, "cVersion", this->config.language.c, "cVersion", langC))
+                return false;
+            else if (!langC && j.contains("c") &&
+                     !readVersion(j, "c", this->config.language.c, "c", langC))
+                return false;
+        }
+        if (!langCpp) {
+            if (j.contains("cppVersion") &&
+                !readVersion(j, "cppVersion", this->config.language.cpp, "cppVersion", langCpp))
+                return false;
+            else if (!langCpp && j.contains("cpp") &&
+                     !readVersion(j, "cpp", this->config.language.cpp, "cpp", langCpp))
+                return false;
+        }
+        // Very old location: inside `compiler`.
+        if (j.contains("compiler") && j["compiler"].is_object()) {
+            const auto &c = j["compiler"];
+            if (!langC && c.contains("cVersion") &&
+                !readVersion(c, "cVersion", this->config.language.c,
+                             "compiler.cVersion", langC))
+                return false;
+            if (!langCpp && c.contains("cppVersion") &&
+                !readVersion(c, "cppVersion", this->config.language.cpp,
+                             "compiler.cppVersion", langCpp))
+                return false;
+        }
+
+        // Keep compatibility mirrors in sync.
+        this->config.compilerPath = this->config.compiler.path;
+        this->config.compilerType = this->config.compiler.type;
+        this->config.cVersion = this->config.language.c;
+        this->config.cppVersion = this->config.language.cpp;
+
+        // Dependency facts for the future package manager.
+        // Example: "requirements": { "file": "", "json": "1.0.0" }
+        if (j.contains("requirements")) {
+            if (!j["requirements"].is_object()) {
+                projectError(*this, managerPath,
+                             "\"requirements\" must be an object");
+                return false;
+            }
+            for (auto it = j["requirements"].begin(); it != j["requirements"].end(); ++it) {
+                if (!it.value().is_string()) {
+                    projectError(*this, managerPath,
+                                 "\"requirements." + it.key() + "\" must be a string");
+                    return false;
+                }
+                this->config.requirements.emplace_back(it.key(), it.value().get<string>());
+            }
+        }
+
+        // Build targets: "target" (default) and "targets" (map or name array).
+        if (j.contains("target")) {
+            if (!j["target"].is_string() || j["target"].get<string>().empty()) {
+                projectError(*this, managerPath,
+                             "\"target\" must be a non-empty string");
+                return false;
+            }
+            this->config.target = j["target"].get<string>();
+        }
+        if (j.contains("targets")) {
+            const auto &tj = j["targets"];
+            auto readTargetField = [&](const nlohmann::json &obj, const char *key,
+                                       std::string &out) -> bool {
+                if (!obj.contains(key)) return true;
+                if (!obj[key].is_string()) {
+                    projectError(*this, managerPath,
+                                 std::string("\"targets.") + key +
+                                 "\" entry must be a string");
+                    return false;
+                }
+                out = obj[key].get<string>();
+                return true;
+            };
+            if (tj.is_object()) {
+                for (auto it = tj.begin(); it != tj.end(); ++it) {
+                    if (it.key().empty() || !it.value().is_object()) {
+                        projectError(*this, managerPath,
+                                     "\"targets." + it.key() +
+                                     "\" must be a target object");
+                        return false;
+                    }
+                    TargetConfig t;
+                    t.name = it.key();
+                    const auto &o = it.value();
+                    if (!readTargetField(o, "os", t.os)) return false;
+                    if (!readTargetField(o, "arch", t.arch)) return false;
+                    if (!readTargetField(o, "triple", t.triple)) return false;
+                    if (!readTargetField(o, "compiler", t.compiler)) return false;
+                    if (!readTargetField(o, "libPrefix", t.libPrefix)) return false;
+                    if (!readTargetField(o, "libSuffix", t.libSuffix)) return false;
+                    this->config.targets.emplace(t.name, std::move(t));
+                }
+            } else if (tj.is_array()) {
+                for (const auto &item : tj) {
+                    if (!item.is_string() || item.get<string>().empty()) {
+                        projectError(*this, managerPath,
+                                     "\"targets\" array entries must be non-empty strings");
+                        return false;
+                    }
+                    TargetConfig t;
+                    t.name = item.get<string>();
+                    this->config.targets.emplace(t.name, std::move(t));
+                }
+            } else {
+                projectError(*this, managerPath,
+                             "\"targets\" must be an object or an array of names");
+                return false;
+            }
         }
 
         return true;
@@ -120,6 +284,12 @@ fs::path Project::locateModule(const string &moduleName) const {
     fs::path local_module_dir = this->rootDir / "modules" / moduleName;
     if (fs::exists(local_module_dir)  && fs::is_directory(local_module_dir)) {
         return local_module_dir;
+    }
+
+    // compiler-global modules (package-manager installed, e.g. libely/IO)
+    fs::path global_module_dir = getGlobalModulesDir() / moduleName;
+    if (fs::exists(global_module_dir) && fs::is_directory(global_module_dir)) {
+        return global_module_dir;
     }
 
     // fallback
@@ -154,7 +324,7 @@ bool Project::addLib(const string &moduleName, ModuleInfo &outInfo) {
     if (module_dir.empty()) {
         projectError(*this, this->rootDir / "modules" / moduleName,
                      "module '" + moduleName +
-                     "' not found in local modules/ or across workspace projects");
+                     "' not found in local modules/, compiler modules/ or across workspace projects");
         return false;
     }
 
