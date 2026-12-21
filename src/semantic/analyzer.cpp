@@ -30,10 +30,20 @@ std::string pos(const std::string &file, size_t line) {
     return file + (line ? (":" + std::to_string(line)) : "");
 }
 
+bool isIntegerType(const std::string &t) {
+    return t == "int" || t == "uint" || t == "byte" || t == "ubyte" ||
+           t == "short" || t == "ushort" || t == "more" || t == "umore" ||
+           t == "long" || t == "sizeT";
+}
+
 bool isNumType(const std::string &t) {
-    return t == "int" || t == "flt" || t == "double" || t == "float"
+    return t == "int" || t == "flt" || t == "double" || t == "float" || t == "noised"
         || t == "byte" || t == "ubyte" || t == "short" || t == "ushort"
         || t == "uint" || t == "more" || t == "umore" || t == "long";
+}
+
+bool isBoolConditionType(const std::string &t) {
+    return t == "bool" || t == "any" || isNumType(t);
 }
 
 bool isBuiltinType(const std::string &t) {
@@ -45,7 +55,7 @@ bool isBuiltinType(const std::string &t) {
     base = base.substr(0, base.find('<'));
     if (base == "dict" || base == "arr") return true;   // ready-made C++ classes
     return base == "void" || base == "bool" || base == "str" || base == "char" || base == "any"
-        || base == "atom" || base == "sentinel" || isNumType(base);
+        || base == "atom" || base == "sentinel" || base == "noised" || isNumType(base);
 }
 
 // ---------------------------------------------------------------------------
@@ -94,7 +104,7 @@ struct Analyzer {
         for (const char *t : {"int", "flt", "str", "void", "bool", "char", "double",
                               "float", "byte", "ubyte", "short", "ushort", "uint",
                               "more", "umore", "any", "atom", "sentinel", "auto",
-                              "dict", "arr"}) {
+                              "dict", "arr", "noised"}) {
             builtins.insert(t);
         }
     }
@@ -237,91 +247,173 @@ struct Analyzer {
         return nullptr;
     }
 
-    bool isKnownType(const std::string &type, const std::vector<std::string> &tparams) const {
-        if (type.empty() || hasNative) return true;
-        std::string t = type;
-        for (char &c : t) {
-            if (c == '*' || c == '&' || c == ',') c = ' ';
-        }
-        std::istringstream is(t);
-        std::string tok;
-        bool sawAny = false;
-        while (is >> tok) {
-            if (tok == "const" || tok == "volatile" || tok == "unsigned" ||
-                tok == "signed" || tok == "long" || tok == "struct" ||
-                tok == "class" || tok == "typename" || tok == "enum" || tok == ".") {
-                continue;
+    // Check a type spelling and its generic shape. Returns an empty string when
+    // valid; otherwise a diagnostic reason. For native projects unknown C++
+    // types stay allowed, but built-in container shapes and template arities are
+    // still enforced.
+    std::string typeSpecError(const std::string &type,
+                              const std::vector<std::string> &tparams) const {
+        std::string t = trimStr(type);
+        for (;;) {
+            bool changed = false;
+            for (const char *q : {"const ", "volatile ", "struct ", "class ",
+                                  "typename ", "enum "}) {
+                if (t.rfind(q, 0) == 0) {
+                    t = trimStr(t.substr(std::string(q).size()));
+                    changed = true;
+                }
             }
-            sawAny = true;
-            if (tok.find('<') != std::string::npos) {
-                const std::string base = stripGeneric(tok);
-                if (isBuiltinType(base) || classes.count(normName(base)) ||
-                    typedefs.count(normName(base))) continue;
-                if (std::find(tparams.begin(), tparams.end(), base) != tparams.end()) continue;
-                return false;
-            }
-            if (isBuiltinType(tok)) continue;
-            if (std::find(tparams.begin(), tparams.end(), tok) != tparams.end()) continue;
-            if (classes.count(normName(tok)) || typedefs.count(normName(tok))) continue;
-            if (tok.find('.') != std::string::npos || tok.find("::") != std::string::npos) continue;
-            return false;
+            if (!changed) break;
         }
-        return sawAny || type.empty();
+        while (!t.empty() && (t.back() == '*' || t.back() == '&')) t.pop_back();
+        t = trimStr(t);
+        if (t.empty()) return {};
+
+        const size_t lt = t.find('<');
+        if (lt != std::string::npos) {
+            std::string base;
+            std::vector<std::string> args;
+            if (!splitGeneric(t, base, args)) return "malformed generic type '" + type + "'";
+            base = trimStr(base);
+            if (base == "dict") {
+                if (args.size() != 1)
+                    return "dict<V> requires exactly one type argument (the key is always str)";
+                std::string sub = typeSpecError(args[0], tparams);
+                if (!sub.empty()) return sub;
+                return {};
+            }
+            if (base == "arr") {
+                if (args.size() != 1)
+                    return "arr<T> requires exactly one type argument";
+                std::string sub = typeSpecError(args[0], tparams);
+                if (!sub.empty()) return sub;
+                return {};
+            }
+            const ClassInfo *ci = findClass(base);
+            if (ci) {
+                if (ci->templateParams.size() != args.size())
+                    return "generic class '" + ci->name + "' expects " +
+                           std::to_string(ci->templateParams.size()) +
+                           " type argument(s), got " + std::to_string(args.size());
+                for (const auto &a : args) {
+                    std::string sub = typeSpecError(a, tparams);
+                    if (!sub.empty()) return sub;
+                }
+                return {};
+            }
+            if (isBuiltinType(base))
+                return "type '" + base + "' does not take type arguments";
+            if (hasNative) return {};
+            return "unknown type '" + base + "'";
+        }
+
+        if (t == "dict")
+            return "dict<V> requires a value type argument (the key is always str)";
+        if (t == "arr")
+            return "arr<T> requires an element type argument";
+
+        const ClassInfo *ci = findClass(t);
+        if (ci && !ci->templateParams.empty())
+            return "generic class '" + ci->name + "' requires template arguments <...>";
+        if (isBuiltinType(t)) return {};
+        if (std::find(tparams.begin(), tparams.end(), t) != tparams.end()) return {};
+        if (classes.count(normName(t)) || typedefs.count(normName(t))) return {};
+        if (t.find('.') != std::string::npos || t.find("::") != std::string::npos) return {};
+        // C-style multi-word types (unsigned long, long long, ...)
+        {
+            std::istringstream is(t);
+            std::string w;
+            bool any = false, all = true;
+            while (is >> w) {
+                any = true;
+                if (w == "const" || w == "volatile" || w == "unsigned" ||
+                    w == "signed" || w == "long" || w == "short" || w == "int" ||
+                    w == "char" || w == "void" || w == "bool" || w == "double" ||
+                    w == "float" || w == "struct" || w == "class" ||
+                    w == "typename" || w == "enum" || w == ".") {
+                    continue;
+                }
+                if (!isBuiltinType(w)) { all = false; break; }
+            }
+            if (any && all) return {};
+        }
+        if (hasNative) return {};
+        return "unknown type '" + t + "'";
+    }
+
+    bool isKnownType(const std::string &type,
+                     const std::vector<std::string> &tparams) const {
+        return typeSpecError(type, tparams).empty();
     }
 
     void validateTypes() {
-        if (hasNative) return;   // one code space: C++ types may be external
+        for (const auto &s : out.symbols) {
+            if (s.kind != "typedef" || s.type.empty()) continue;
+            std::string e = typeSpecError(s.type, {});
+            if (!e.empty())
+                error(s.file, s.line, "invalid typedef '" + s.name + "': " + e);
+        }
         for (const auto &g : globals) {
             if (g.kind == "func") {
                 std::vector<std::string> tp = g.templateParams;
-                if (!g.ret.empty() && !isKnownType(g.ret, tp)) {
-                    error(g.file, g.line, "unknown return type '" + g.ret + "' for '" + g.name + "'");
+                if (!g.ret.empty()) {
+                    std::string e = typeSpecError(g.ret, tp);
+                    if (!e.empty())
+                        error(g.file, g.line, "invalid return type '" + g.ret + "' for '" +
+                              g.name + "': " + e);
                 }
                 for (const auto &p : g.params) {
-                    if (!isKnownType(p, tp)) {
-                        error(g.file, g.line, "unknown parameter type '" + p + "' in '" + g.name + "'");
-                    }
+                    std::string e = typeSpecError(p, tp);
+                    if (!e.empty())
+                        error(g.file, g.line, "invalid parameter type '" + p + "' in '" +
+                              g.name + "': " + e);
                 }
             } else if (g.kind == "var" && !g.type.empty()) {
-                if (!isKnownType(g.type, {})) {
-                    error(g.file, g.line, "unknown type '" + g.type + "' for variable '" + g.name + "'");
-                }
+                std::string e = typeSpecError(g.type, {});
+                if (!e.empty())
+                    error(g.file, g.line, "invalid type '" + g.type + "' for variable '" +
+                          g.name + "': " + e);
             }
         }
         for (const auto &kv : classes) {
             const ClassInfo &ci = kv.second;
             for (const auto &f : ci.vars) {
-                if (!isKnownType(f.type, ci.templateParams)) {
-                    error(f.file, f.line, "unknown type '" + f.type + "' for field '" + f.name +
-                          "' in '" + ci.name + "'");
-                }
+                std::string e = typeSpecError(f.type, ci.templateParams);
+                if (!e.empty())
+                    error(f.file, f.line, "invalid type '" + f.type + "' for field '" +
+                          f.name + "' in '" + ci.name + "': " + e);
             }
             for (const auto &f : ci.funcs) {
+                if (hasModifier(f.modifiers, "synthesized")) continue;
                 std::vector<std::string> tp = ci.templateParams;
                 tp.insert(tp.end(), f.templateParams.begin(), f.templateParams.end());
-                if (!f.ret.empty() && !isKnownType(f.ret, tp)) {
-                    error(f.file, f.line, "unknown return type '" + f.ret + "' for method '" +
-                          f.name + "' in '" + ci.name + "'");
+                if (!f.ret.empty()) {
+                    std::string e = typeSpecError(f.ret, tp);
+                    if (!e.empty())
+                        error(f.file, f.line, "invalid return type '" + f.ret + "' for method '" +
+                              f.name + "' in '" + ci.name + "': " + e);
                 }
                 for (const auto &p : f.params) {
-                    if (!isKnownType(p, tp)) {
-                        error(f.file, f.line, "unknown parameter type '" + p + "' in method '" +
-                              f.name + "' of '" + ci.name + "'");
-                    }
+                    std::string e = typeSpecError(p, tp);
+                    if (!e.empty())
+                        error(f.file, f.line, "invalid parameter type '" + p + "' in method '" +
+                              f.name + "' of '" + ci.name + "': " + e);
                 }
             }
             for (const auto &op : ci.ops) {
                 const SymbolInfo &f = op.second;
                 std::vector<std::string> tp = ci.templateParams;
-                if (!f.ret.empty() && !isKnownType(f.ret, tp)) {
-                    error(f.file, f.line, "unknown return type '" + f.ret + "' for fieldop '" +
-                          f.name + "' in '" + ci.name + "'");
+                if (!f.ret.empty()) {
+                    std::string e = typeSpecError(f.ret, tp);
+                    if (!e.empty())
+                        error(f.file, f.line, "invalid return type '" + f.ret +
+                              "' for fieldop '" + f.name + "' in '" + ci.name + "': " + e);
                 }
                 for (const auto &p : f.params) {
-                    if (!isKnownType(p, tp)) {
-                        error(f.file, f.line, "unknown parameter type '" + p +
-                              "' in fieldop '" + f.name + "' of '" + ci.name + "'");
-                    }
+                    std::string e = typeSpecError(p, tp);
+                    if (!e.empty())
+                        error(f.file, f.line, "invalid parameter type '" + p +
+                              "' in fieldop '" + f.name + "' of '" + ci.name + "': " + e);
                 }
             }
         }
@@ -656,10 +748,44 @@ struct Analyzer {
             // a `wait` constructor argument.
             for (const auto &f : ci.vars) {
                 if (f.isStaticStorage) continue;
-                if (!f.isWait && !f.hasInitializer) {
+                if (f.isWait && f.isUnwait) {
                     error(f.file, f.line,
                           "field '" + f.name + "' in '" + ci.name +
-                          "' must be initialized (or declared 'wait')");
+                          "' cannot be both 'wait' and 'unwait'");
+                }
+                if (f.isUnwait) {
+                    const SymbolInfo *baseWait = nullptr;
+                    for (const auto &anc : ci.ancestors) {
+                        auto ait = classes.find(anc);
+                        if (ait == classes.end()) continue;
+                        for (const auto &bv : ait->second.vars) {
+                            if (bv.name == f.name && bv.isWait) {
+                                baseWait = &bv;
+                                break;
+                            }
+                        }
+                        if (baseWait) break;
+                    }
+                    if (!baseWait) {
+                        error(f.file, f.line,
+                              "'unwait' field '" + f.name + "' in '" + ci.name +
+                              "' must redeclare a 'wait' field of a base class");
+                    } else if (resolveType(f.type) != resolveType(baseWait->type)) {
+                        error(f.file, f.line,
+                              "'unwait' field '" + f.name + "' in '" + ci.name +
+                              "' has type '" + f.type + "', expected base wait type '" +
+                              baseWait->type + "'");
+                    }
+                }
+                if (!f.isWait && !f.hasInitializer) {
+                    const std::string rt = resolveType(f.type);
+                    const bool defaultConstructible =
+                        rt.rfind("arr<", 0) == 0 || rt.rfind("dict<", 0) == 0 ||
+                        rt.rfind("Ptr<", 0) == 0;
+                    if (!defaultConstructible)
+                        error(f.file, f.line,
+                              "field '" + f.name + "' in '" + ci.name +
+                              "' must be initialized (or declared 'wait')");
                 }
             }
             const bool isAbstractClass = hasModifier(ci.modifiers, "abstract");
@@ -709,6 +835,37 @@ struct Analyzer {
         return t == "dict";
     }
 
+
+
+    static bool splitContainerType(const std::string &raw, std::string &base,
+                                   std::vector<std::string> &args) {
+        std::string t = trimStr(raw);
+        for (const char *q : {"const ", "volatile "}) {
+            if (t.rfind(q, 0) == 0) t = trimStr(t.substr(std::string(q).size()));
+        }
+        while (!t.empty() && (t.back() == '*' || t.back() == '&')) t.pop_back();
+        if (t.find('<') == std::string::npos) return false;
+        return splitGeneric(t, base, args);
+    }
+
+    // dict<V>: the key is always str; returns V (empty when not a dict).
+    std::string dictValueType(const std::string &raw) const {
+        std::string base;
+        std::vector<std::string> args;
+        if (!splitContainerType(raw, base, args)) return {};
+        if (trimStr(base) != "dict" || args.size() != 1) return {};
+        return args[0];
+    }
+
+    // arr<T>: returns T (empty when not an array).
+    std::string arrElementType(const std::string &raw) const {
+        std::string base;
+        std::vector<std::string> args;
+        if (!splitContainerType(raw, base, args)) return {};
+        if (trimStr(base) != "arr" || args.size() != 1) return {};
+        return args[0];
+    }
+
     bool isPrimitiveTransferType(const std::string &raw) const {
         std::string t = raw;
         while (!t.empty() && (t.back() == '*' || t.back() == '&')) t.pop_back();
@@ -753,6 +910,7 @@ struct Analyzer {
         std::string returnType;
         int loopDepth = 0;
         bool constMethod = false;
+        std::vector<std::string> templateParams;
         std::map<std::pair<std::string, std::string>, int> dictAccessCount;
         const ClassInfo *cls = nullptr;
 
@@ -813,6 +971,72 @@ struct Analyzer {
             memberExpr.isCached = true;
             out.cachedAccesses++;
         }
+    }
+
+    void checkLiteralValue(const std::string &expected, const ExprPtr &v,
+                           LocalScope &scope, const std::string &file,
+                           const ::Elica::Core::Position &pos) {
+        if (!v) return;
+        const std::string exp = resolveType(expected);
+        if (v->kind == Expr::DICT_LIT) {
+            const std::string vtype = dictValueType(exp);
+            if (!vtype.empty()) {
+                for (const auto &kv : v->dictItems) {
+                    std::string kt = kv.first ? inferExpr(*kv.first, scope, file) : "any";
+                    if (kt != "str" && kt != "any" && resolveType(kt) != "str")
+                        error(file, v->pos, "dict key must be 'str' (got '" + kt + "')");
+                    checkLiteralValue(vtype, kv.second, scope, file, pos);
+                }
+                return;
+            }
+        } else if (v->kind == Expr::ARRAY_LIT) {
+            const std::string etype = arrElementType(exp);
+            if (!etype.empty()) {
+                for (const auto &item : v->arrayItems)
+                    checkLiteralValue(etype, item, scope, file, pos);
+                return;
+            }
+        }
+        const std::string vt = inferExpr(*v, scope, file);
+        if (!coerce(vt, resolveType(expected), file, pos.line))
+            error(file, pos, "cannot use '" + vt + "' as '" + expected +
+                  "' in collection literal");
+    }
+
+    std::string inferLiteralWithExpected(const std::string &expected,
+                                         const ExprPtr &lit, LocalScope &scope,
+                                         const std::string &file,
+                                         const ::Elica::Core::Position &pos) {
+        if (!lit) return "any";
+        const std::string exp = resolveType(expected);
+        if (lit->kind == Expr::DICT_LIT) {
+            const std::string vtype = dictValueType(exp);
+            if (vtype.empty() && !arrElementType(exp).empty()) {
+                error(file, lit->pos, "array literal cannot initialize '" + expected + "'");
+                return "any";
+            }
+            for (const auto &kv : lit->dictItems) {
+                std::string kt = kv.first ? inferExpr(*kv.first, scope, file) : "any";
+                if (kt != "str" && kt != "any" && resolveType(kt) != "str")
+                    error(file, lit->pos, "dict key must be 'str' (got '" + kt + "')");
+                if (!vtype.empty()) checkLiteralValue(vtype, kv.second, scope, file, pos);
+                else if (kv.second) (void)inferExpr(*kv.second, scope, file);
+            }
+            return vtype.empty() ? "any" : ("dict<" + vtype + ">");
+        }
+        if (lit->kind == Expr::ARRAY_LIT) {
+            const std::string etype = arrElementType(exp);
+            if (etype.empty() && !dictValueType(exp).empty()) {
+                error(file, lit->pos, "dict literal cannot initialize '" + expected + "'");
+                return "any";
+            }
+            for (const auto &v : lit->arrayItems) {
+                if (!etype.empty()) checkLiteralValue(etype, v, scope, file, pos);
+                else if (v) (void)inferExpr(*v, scope, file);
+            }
+            return etype.empty() ? "any" : ("arr<" + etype + ">");
+        }
+        return inferExpr(*lit, scope, file);
     }
 
     // Build a `NS::name` / `a::b::c` path from a dotted member expression.
@@ -1018,6 +1242,18 @@ struct Analyzer {
         std::vector<std::string> targs;
         const bool genericCall = splitGeneric(rawName, baseName, targs);
         const std::string lookupName = genericCall ? baseName : rawName;
+        if (genericCall) {
+            bool badTypeArgs = false;
+            for (const auto &ta : targs) {
+                std::string te = typeSpecError(ta, scope.templateParams);
+                if (!te.empty()) {
+                    error(file, pos, "invalid type argument '" + ta + "' for '" +
+                          rawName + "': " + te);
+                    badTypeArgs = true;
+                }
+            }
+            if (badTypeArgs) return "any";
+        }
         // Built-in runtime functions.
         if (rawName == "except" || rawName == "send" || rawName == "call" ||
             rawName == "free" || rawName == "getThread" || rawName == "freeze" ||
@@ -1026,6 +1262,18 @@ struct Analyzer {
 
         // Constructor call of a generic/non-generic class: `Ptr<T>(obj)`.
         if (const ClassInfo *ci = findClass(lookupName)) {
+            bool genericBad = false;
+            if (!ci->templateParams.empty()) {
+                if (!genericCall || targs.size() != ci->templateParams.size()) {
+                    error(file, pos, "generic class '" + ci->name + "' expects " +
+                          std::to_string(ci->templateParams.size()) +
+                          " type argument(s)");
+                    genericBad = true;
+                }
+            } else if (genericCall && !targs.empty()) {
+                error(file, pos, "class '" + ci->name + "' is not generic");
+                genericBad = true;
+            }
             if (hasModifier(ci->modifiers, "abstract")) {
                 error(file, pos, "cannot instantiate abstract class '" + ci->name + "'");
             }
@@ -1039,10 +1287,8 @@ struct Analyzer {
                       std::to_string(ctor->minParams) + ".." +
                       std::to_string(ctor->params.size()) + " args, got " +
                       std::to_string(actuals.size()));
-            } else if (ctor) {
-                std::string gbase; std::vector<std::string> gargs;
-                splitGeneric(lookupName, gbase, gargs);
-                auto subst = makeSubst(ci->templateParams, gargs);
+            } else if (ctor && !genericBad) {
+                auto subst = makeSubst(ci->templateParams, targs);
                 for (size_t i = 0; i < actuals.size(); ++i) {
                     std::string expected = substType(resolveType(ctor->params[i]), subst);
                     if (!coerce(actuals[i], expected, file, pos.line)) {
@@ -1142,7 +1388,14 @@ struct Analyzer {
             // dict/arr literals are backed by ready-made C++ classes — no
             // special semantic literal type is invented here.
             case Expr::DICT_LIT:
+                for (const auto &kv : e.dictItems) {
+                    if (kv.first) (void)inferExpr(*kv.first, scope, file);
+                    if (kv.second) (void)inferExpr(*kv.second, scope, file);
+                }
+                return "any";
             case Expr::ARRAY_LIT:
+                for (const auto &v : e.arrayItems)
+                    if (v) (void)inferExpr(*v, scope, file);
                 return "any";
             case Expr::IDENT: {
                 if (SymbolInfo *v = scope.find(e.text)) {
@@ -1175,26 +1428,66 @@ struct Analyzer {
             case Expr::BINARY: {
                 std::string lt = inferExpr(*e.lhs, scope, file);
                 std::string rt = inferExpr(*e.rhs, scope, file);
+                const std::string bop = e.op.empty() ? e.text : e.op;
                 // F3OPL fieldop dispatch: LHS class first, then commutative RHS.
-                const SymbolInfo *fop = findFieldop(lt, e.op);
-                if (!fop && (e.op == "+" || e.op == "*" || e.op == "==" || e.op == "!="))
-                    fop = findFieldop(rt, e.op);
+                const SymbolInfo *fop = findFieldop(lt, bop);
+                if (!fop && (bop == "+" || bop == "*" || bop == "==" || bop == "!="))
+                    fop = findFieldop(rt, bop);
                 if (fop) {
                     if (fop->params.size() != 1) {
-                        error(file, e.pos, "fieldop '" + e.op + "' expects " +
+                        error(file, e.pos, "fieldop '" + bop + "' expects " +
                               std::to_string(fop->params.size()) + " args, got 1");
                     } else if (!coerce(rt, resolveType(fop->params[0]), file, e.pos.line)) {
-                        error(file, e.pos, "fieldop '" + e.op + "' cannot accept '" + rt + "'");
+                        error(file, e.pos, "fieldop '" + bop + "' cannot accept '" + rt + "'");
                     }
                     return fop->ret;
                 }
-                if (e.op == "+" && (lt == "str" || rt == "str")) return "str";
-                if (isNumType(lt) && isNumType(rt)) return (lt == "flt" || rt == "flt") ? "flt" : "int";
-                if (lt == "str" && rt == "str") return "str";
-                if (lt == "rt" && e.op == "==") return "bool";
-                if (e.op == "==" || e.op == "!=" || e.op == "<" || e.op == ">"
-                    || e.op == "<=" || e.op == ">=" || e.op == "&&" || e.op == "||") {
+                if (lt == "rt" && bop == "==") return "bool";
+                if (bop == "+" && (lt == "str" || rt == "str")) {
+                    if ((lt == "str" || lt == "any") && (rt == "str" || rt == "any"))
+                        return "str";
+                    error(file, e.pos, "operator '+' cannot combine '" + lt + "' and '" +
+                          rt + "'");
+                    return "str";
+                }
+                if (isNumType(lt) && isNumType(rt)) {
+                    if (lt == "double" || rt == "double") return "double";
+                    if (lt == "flt" || rt == "flt" || lt == "float" ||
+                        rt == "float" || lt == "noised" || rt == "noised")
+                        return "flt";
+                    return "int";
+                }
+                if (lt == "str" && rt == "str" && bop == "+") return "str";
+                const bool isCmp = (bop == "==" || bop == "!=" || bop == "<" ||
+                                    bop == ">" || bop == "<=" || bop == ">=");
+                if (isCmp) {
+                    const bool compatible = (lt == rt) || (lt == "any") || (rt == "any") ||
+                                            (isNumType(lt) && isNumType(rt));
+                    if (!compatible)
+                        error(file, e.pos, "operator '" + bop + "' cannot compare '" + lt +
+                              "' and '" + rt + "'");
                     return "bool";
+                }
+                if (bop == "&&" || bop == "||") {
+                    if (!isBoolConditionType(lt) || !isBoolConditionType(rt))
+                        error(file, e.pos, "logical operator '" + bop +
+                              "' requires bool operands (got '" + lt + "' and '" + rt + "')");
+                    return "bool";
+                }
+                if (bop == "+" || bop == "-" || bop == "*" || bop == "/" || bop == "%" ||
+                    bop == "^" || bop == "&" || bop == "|" || bop == "<<" ||
+                    bop == ">>") {
+                    if (!isNumType(lt) || !isNumType(rt)) {
+                        error(file, e.pos, "operator '" + bop +
+                              "' requires numeric operands (got '" + lt + "' and '" +
+                              rt + "')");
+                        return "any";
+                    }
+                    if (lt == "double" || rt == "double") return "double";
+                    if (lt == "flt" || rt == "flt" || lt == "float" ||
+                        rt == "float" || lt == "noised" || rt == "noised")
+                        return "flt";
+                    return "int";
                 }
                 return "any";
             }
@@ -1211,8 +1504,19 @@ struct Analyzer {
                     return "any";
                 }
                 // infer operand first
-                (void)inferExpr(*e.lhs, scope, file);
-                if (op == "!") return "bool";
+                std::string ot = e.lhs ? inferExpr(*e.lhs, scope, file) : "any";
+                if (op == "!") {
+                    if (!isBoolConditionType(ot))
+                        error(file, e.pos, "operator '!' requires a bool/any operand (got '" +
+                              ot + "')");
+                    return "bool";
+                }
+                if (op == "-" || op == "+" || op == "~") {
+                    if (ot != "any" && !isNumType(ot))
+                        error(file, e.pos, "unary operator '" + op +
+                              "' requires a numeric operand (got '" + ot + "')");
+                    return ot == "any" ? "any" : ot;
+                }
                 return "any";
             }
             case Expr::ASSIGN: {
@@ -1231,7 +1535,11 @@ struct Analyzer {
                     } else if (v || g || field) {
                         const std::string tname = e.target->text;
                         const std::string ttype = v ? v->type : (g ? g->type : field->type);
-                        if (v && v->isConst || g && g->isConst || field && field->isConst) {
+                        const bool constViolated = 
+                            (v && v->isConst && v->initialized) ||
+                            (g && g->isConst && g->initialized) ||
+                            (field && field->isConst && field->initialized);
+                        if (constViolated) {
                             error(file, e.pos, "cannot assign to const variable/field '" + tname + "'");
                         }
                         if (field && scope.constMethod)
@@ -1285,6 +1593,9 @@ struct Analyzer {
                             error(file, e.pos, "address of a local stack value escapes into '" +
                                   tname + "'");
                         }
+                        if (v) const_cast<SymbolInfo*>(v)->initialized = true;
+                        if (g) const_cast<SymbolInfo*>(g)->initialized = true;
+                        if (field) const_cast<SymbolInfo*>(field)->initialized = true;
                     }
                 } else if (e.target->kind == Expr::MEMBER && e.value) {
                     std::string bt = e.target->base ? inferExpr(*e.target->base, scope, file) : "";
@@ -1293,6 +1604,14 @@ struct Analyzer {
                     const std::string &mname = e.target->members.empty()
                         ? std::string() : e.target->members.front();
                     const SymbolInfo *fm = ci ? findInClass(ci, mname) : nullptr;
+                    if (ci && !ci->native) {
+                        if (!fm)
+                            error(file, e.pos, "no field '" + mname + "' in class '" +
+                                  ci->name + "'");
+                        else if (fm->kind != "field")
+                            error(file, e.pos, "cannot assign to method '" + mname +
+                                  "' of class '" + ci->name + "'");
+                    }
                     if (e.target->base && e.target->base->kind == Expr::THIS && scope.constMethod)
                         error(file, e.pos, "cannot modify field '" + mname + "' in a const method");
                     if (fm && fm->isConst)
@@ -1310,6 +1629,11 @@ struct Analyzer {
                         if (SymbolInfo *src = scope.find(e.value->text))
                             src->moved = (ts == "heap" && ss == "stack");
                     }
+                } else if (e.target->kind == Expr::INDEX && e.value) {
+                    std::string tt = inferExpr(*e.target, scope, file);
+                    if (tt != "any" && !coerce(vt, tt, file, e.pos.line))
+                        error(file, e.pos, "cannot assign '" + vt + "' to element of type '" +
+                              tt + "'");
                 } else {
                     (void)inferExpr(*e.target, scope, file);
                 }
@@ -1317,7 +1641,8 @@ struct Analyzer {
             }
             case Expr::TERNARY: {
                 std::string ct = inferExpr(*e.cond, scope, file);
-                (void)ct;
+                if (!isBoolConditionType(ct))
+                    error(file, e.pos, "ternary condition must be bool/num (got '" + ct + "')");
                 std::string tt = inferExpr(*e.thenBranch, scope, file);
                 std::string ft = inferExpr(*e.elseBranch, scope, file);
                 if (tt == ft) return tt;
@@ -1376,18 +1701,34 @@ struct Analyzer {
                     std::string baseType = inferExpr(*e.callee->base, scope, file);
                     noteDictAccess(*e.callee, scope);
                     if (!e.callee->members.empty()) {
-                        const std::string &mname = e.callee->members.front();
+                        const std::string &mnameFull = e.callee->members.front();
+                        std::string mname, mb;
+                        std::vector<std::string> mtargs;
+                        const bool mgeneric = splitGeneric(mnameFull, mb, mtargs);
+                        if (mgeneric) mname = mb; else mname = mnameFull;
                         if (const ClassInfo *ci = findClass(baseType)) {
                             const SymbolInfo *m = findInClass(ci, mname);
                             if (m && m->kind == "func") {
+                                if (!m->templateParams.empty() && !mgeneric) {
+                                    error(file, e.pos, "generic method '" + baseType + "." + m->name +
+                                          "' expects template arguments <...>");
+                                } else if (mgeneric && m->templateParams.size() != mtargs.size()) {
+                                    error(file, e.pos, "generic method '" + baseType + "." + m->name +
+                                          "' expects " + std::to_string(m->templateParams.size()) +
+                                          " type argument(s), got " + std::to_string(mtargs.size()));
+                                }
                                 // member call: check args (arity AND types)
                                 std::vector<std::string> actuals;
                                 for (const auto &a : e.args) actuals.push_back(inferExpr(*a, scope, file));
                                 std::string gbase; std::vector<std::string> gargs;
                                 splitGeneric(baseType, gbase, gargs);
                                 auto subst = makeSubst(ci->templateParams, gargs);
+                                if (mgeneric) {
+                                    auto msubst = makeSubst(m->templateParams, mtargs);
+                                    for (const auto &kv : msubst) subst[kv.first] = kv.second;
+                                }
                                 if (actuals.size() > m->params.size() || actuals.size() < m->minParams) {
-                                    error(file, e.pos, "call to '" + baseType + "." + mname +
+                                    error(file, e.pos, "call to '" + baseType + "." + mnameFull +
                                           "('" + joinTypes(m->params) + ")' with " +
                                           std::to_string(actuals.size()) + " args");
                                 } else {
@@ -1401,6 +1742,14 @@ struct Analyzer {
                                 }
                                 return substType(m->ret, subst);
                             }
+                            if (!ci->native) {
+                                if (m)
+                                    error(file, e.pos, "'" + mname + "' in class '" + ci->name +
+                                          "' is not a method");
+                                else
+                                    error(file, e.pos, "no method '" + mname + "' in class '" +
+                                          ci->name + "'");
+                            }
                         }
                     }
                 }
@@ -1409,8 +1758,25 @@ struct Analyzer {
                 return "any";
             }
             case Expr::INDEX: {
-                (void)inferExpr(*e.base, scope, file);
-                if (e.index) inferExpr(*e.index, scope, file);
+                std::string bt = inferExpr(*e.base, scope, file);
+                std::string it = e.index ? inferExpr(*e.index, scope, file) : "any";
+                const std::string dictVal = dictValueType(bt);
+                if (!dictVal.empty()) {
+                    if (it != "str" && it != "any" && resolveType(it) != "str") {
+                        error(file, e.pos, "dict key must be 'str' (got '" + it + "')");
+                    }
+                    return dictVal.empty() ? "any" : dictVal;
+                }
+                const std::string arrElem = arrElementType(bt);
+                if (!arrElem.empty()) {
+                    if (it != "any" && !isIntegerType(resolveType(it))) {
+                        error(file, e.pos, "array index must be an integer (got '" + it + "')");
+                    }
+                    return arrElem.empty() ? "any" : arrElem;
+                }
+                if (bt != "any") {
+                    error(file, e.pos, "value of type '" + bt + "' cannot be indexed");
+                }
                 return "any";
             }
             case Expr::MEMBER: {
@@ -1436,12 +1802,19 @@ struct Analyzer {
                             const std::string raw = !fm->type.empty() ? fm->type : fm->ret;
                             return substType(raw, subst);
                         }
+                        if (!ci->native)
+                            error(file, e.pos, "no field or method '" + mname +
+                                  "' in class '" + ci->name + "'");
                     }
                 }
                 return "any";
             }
             case Expr::INC_DEC: {
-                return inferExpr(*e.lhs, scope, file);
+                std::string it = inferExpr(*e.lhs, scope, file);
+                if (it != "any" && !isNumType(it))
+                    error(file, e.pos, "increment/decrement requires a numeric operand (got '" +
+                          it + "')");
+                return it;
             }
             case Expr::NEW_EXPR: {
                 if (e.newType.empty()) return "any";
@@ -1481,12 +1854,22 @@ struct Analyzer {
                 // explicit typing: type must be known
                 std::string resolved = resolveType(t);
                 bool isCppType = hasNative && (t.find("::") != std::string::npos || t.find(".") != std::string::npos);
-                if (!isCppType && !isBuiltinType(resolved) && !findClass(resolved)
-                    && typedefs.count(normName(t)) == 0) {
-                    error(file, s.pos, "unknown type '" + t + "' for variable '" + s.name + "'");
+                if (!isCppType) {
+                    std::string te = typeSpecError(t, scope.templateParams);
+                    if (!te.empty())
+                        error(file, s.pos, "invalid type '" + t + "' for variable '" +
+                              s.name + "': " + te);
                 }
                 if (s.initExpr) {
-                    std::string it = inferExpr(*s.initExpr, scope, file);
+                    std::string it;
+                    if ((s.initExpr->kind == Expr::DICT_LIT ||
+                         s.initExpr->kind == Expr::ARRAY_LIT) &&
+                        (!dictValueType(resolved).empty() ||
+                         !arrElementType(resolved).empty())) {
+                        it = inferLiteralWithExpected(resolved, s.initExpr, scope, file, s.pos);
+                    } else {
+                        it = inferExpr(*s.initExpr, scope, file);
+                    }
                     // Skip type check for C++ types (we don't know their structure)
                     if (!isCppType && !coerce(it, resolved, file, s.pos.line)) {
                         error(file, s.pos, "cannot initialize '" + s.name + "' of type '" +
@@ -1549,7 +1932,11 @@ struct Analyzer {
                 return;
             }
             case Stmt::IF:
-                if (s.cond) inferExpr(*s.cond, scope, file);
+                if (s.cond) {
+                    std::string ct = inferExpr(*s.cond, scope, file);
+                    if (!isBoolConditionType(ct))
+                        error(file, s.pos, "if condition must be bool/num (got '" + ct + "')");
+                }
                 if (s.thenBranch) {
                     scope.push();
                     analyzeStmt(*s.thenBranch, scope, file);
@@ -1562,7 +1949,11 @@ struct Analyzer {
                 }
                 return;
             case Stmt::WHILE:
-                if (s.cond) inferExpr(*s.cond, scope, file);
+                if (s.cond) {
+                    std::string ct = inferExpr(*s.cond, scope, file);
+                    if (!isBoolConditionType(ct))
+                        error(file, s.pos, "while condition must be bool/num (got '" + ct + "')");
+                }
                 if (!s.body.empty()) {
                     scope.push();
                     scope.loopDepth++;
@@ -1579,12 +1970,20 @@ struct Analyzer {
                     scope.loopDepth--;
                     scope.pop();
                 }
-                if (s.cond) inferExpr(*s.cond, scope, file);
+                if (s.cond) {
+                    std::string ct = inferExpr(*s.cond, scope, file);
+                    if (!isBoolConditionType(ct))
+                        error(file, s.pos, "do-while condition must be bool/num (got '" + ct + "')");
+                }
                 return;
             case Stmt::FOR: {
                 scope.push();
                 if (s.init) analyzeStmt(*s.init, scope, file);
-                if (s.cond) inferExpr(*s.cond, scope, file);
+                if (s.cond) {
+                    std::string ct = inferExpr(*s.cond, scope, file);
+                    if (!isBoolConditionType(ct))
+                        error(file, s.pos, "for condition must be bool/num (got '" + ct + "')");
+                }
                 if (s.incr) analyzeStmt(*s.incr, scope, file);
                 scope.loopDepth++;
                 if (!s.body.empty()) analyzeStmt(*s.body[0], scope, file);
@@ -1595,8 +1994,11 @@ struct Analyzer {
             case Stmt::FOR_IN: {
                 scope.push();
                 std::string vt = s.type.empty() ? "any" : resolveType(canonicalType(s.type));
-                if (!s.type.empty() && !isBuiltinType(vt) && !findClass(vt)) {
-                    error(file, s.pos, "unknown loop element type '" + vt + "' for '" + s.name + "'");
+                if (!s.type.empty()) {
+                    std::string te = typeSpecError(vt, scope.templateParams);
+                    if (!te.empty())
+                        error(file, s.pos, "invalid loop element type '" + vt + "' for '" +
+                              s.name + "': " + te);
                 }
                 if (s.expr) (void)inferExpr(*s.expr, scope, file);
                 if (!noteVar(scope, s.name, vt, file, s.pos.line, s.type.empty()))
@@ -1712,6 +2114,12 @@ struct Analyzer {
         scope.returnType = fn.ret.empty() ? canonicalType(d->ret) : fn.ret;
         scope.constMethod = hasModifier(d->modifiers, "const") ||
                             hasModifier(fn.modifiers, "const");
+        scope.templateParams = fn.templateParams;
+        if (scope.cls) {
+            scope.templateParams.insert(scope.templateParams.end(),
+                                        scope.cls->templateParams.begin(),
+                                        scope.cls->templateParams.end());
+        }
         // params
         for (size_t i = 0; i < d->params.size(); ++i) {
             const auto &p = d->params[i];

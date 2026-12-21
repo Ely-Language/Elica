@@ -23,6 +23,7 @@ using Elica::Parsing::TypeRef;
 struct FieldRec {
     std::string name;
     std::string typeText; // may contain template parameters / substitutions
+    std::string ownerCpp; // C++ class that directly declares this field
 };
 
 struct TypeRecord {
@@ -566,7 +567,11 @@ private:
             auto it = records_.find(b);
             if (it != records_.end()) collectFields(it->second, out, visiting, r.namespaceName);
         }
-        for (const auto &f : r.fields) out.push_back(f);
+        for (const auto &f : r.fields) {
+            FieldRec copy = f;
+            copy.ownerCpp = r.cppName;
+            out.push_back(std::move(copy));
+        }
         (void)childNs;
         visiting.erase(r.qualifiedName);
     }
@@ -637,9 +642,18 @@ private:
                         "': unknown type '" + f.typeText + "' mapped to Custom");
                 std::string pointee = "nullptr";
                 if (fm.pointee) pointee = "&ely_ti_" + fm.pointee->symbol;
-                std::string line = "    { offsetof(" + r->cppName + ", " + f.name +
-                                   "), sizeof(((" + r->cppName + "*)nullptr)->" + f.name +
-                                   "), " + fm.kind + ", " + pointee + " },";
+                std::string line;
+                if (opts_.useHelperAccessors) {
+                    std::string owner = f.ownerCpp.empty() ? r->cppName : f.ownerCpp;
+                    if (owner.rfind("::", 0) == 0) owner = owner.substr(2);
+                    line = "    { offsetof(" + owner + ", " + f.name +
+                           "), sizeof(static_cast<" + owner + "*>(nullptr)->" + f.name +
+                           "), " + fm.kind + ", " + pointee + " },";
+                } else {
+                    line = "    { offsetof(" + r->cppName + ", " + f.name +
+                           "), sizeof(((" + r->cppName + "*)nullptr)->" + f.name +
+                           "), " + fm.kind + ", " + pointee + " },";
+                }
                 descriptors.push_back(line);
             }
 

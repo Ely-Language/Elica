@@ -116,6 +116,10 @@ private:
     std::vector<fs::path> nativeSourceFiles;
     // native headers (h, hpp)
     std::vector<fs::path> nativeHeaderFiles;
+    // Runtime codebase (collected by Jumper, not parsed as project native code):
+    // ElySquare headers and sources used by codegen/linking.
+    std::vector<fs::path> runtimeSourceFiles;
+    std::vector<fs::path> runtimeHeaderFiles;
     // precompiled libs (.dll, .lib, .a, .so etc)
     std::vector<fs::path> externalLibs;
 
@@ -159,6 +163,9 @@ public:
     const std::vector<fs::path> &getElySourceFiles() const { return this->elySourceFiles; }
     const std::vector<fs::path> &getNativeSourceFiles() const { return this->nativeSourceFiles; }
     const std::vector<fs::path> &getNativeHeaderFiles() const { return this->nativeHeaderFiles; }
+    const std::vector<fs::path> &getRuntimeSourceFiles() const { return this->runtimeSourceFiles; }
+    const std::vector<fs::path> &getRuntimeHeaderFiles() const { return this->runtimeHeaderFiles; }
+    void addRuntimeFile(fs::path path, bool header);
     const std::vector<fs::path> &getExternalLibraries() const { return this->externalLibs; }
 
     Elica::Features::NativeSymbolIndex &getExternalIndex() { return externalIndex; }

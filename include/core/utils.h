@@ -16,6 +16,21 @@ bool createProject(std::string rootPath, const std::string &projectName, const s
 // checks file for IDEs
 std::vector<Error> checkFileForIDE(const fs::path &root);
 
+// Compiler installation layout:
+//   <root>/bin/elica(.exe)
+//   <root>/runtime/elysquare/{lowcode/include,backend/include}
+//   <root>/runtime/elysquare (root-style includes like "backend/include/...")
+//   <root>/runtime/{include,lib}
+//   <root>/toolchain/libcxx/{include,lib}  (optional bundled stdlib)
+//   <root>/modules/<module>                (compiler-global modules, e.g. libely)
+//   <root>/packages/                       (future package-manager store)
+fs::path getExecutablePath();
+fs::path getCompilerRoot();
+std::vector<fs::path> getRuntimeIncludeDirs();
+fs::path getGlobalModulesDir();
+// Host target name in manager convention, e.g. "windows-x64", "linux-x64".
+std::string getHostTargetName();
+
 
 template <typename V>
 class OrderedMap {

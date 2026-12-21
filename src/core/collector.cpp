@@ -9,6 +9,8 @@ Project::Project(fs::path root_dir) : rootDir(move(root_dir)) {
     this->elySourceFiles.clear();
     this->nativeHeaderFiles.clear();
     this->nativeSourceFiles.clear();
+    this->runtimeSourceFiles.clear();
+    this->runtimeHeaderFiles.clear();
     this->externalLibs.clear();
 }
 
@@ -399,6 +401,13 @@ bool Project::addLib(const string &moduleName, ModuleInfo &outInfo) {
                      std::string("failed to load module.json: ") + e.what());
         return false;
     }
+}
+
+void Project::addRuntimeFile(fs::path path, bool header) {
+    auto &into = header ? runtimeHeaderFiles : runtimeSourceFiles;
+    for (const auto &existing : into)
+        if (existing == path) return;
+    into.push_back(std::move(path));
 }
 
 void Project::addFile(fs::path path, FileType type) {

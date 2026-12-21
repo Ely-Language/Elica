@@ -3,6 +3,18 @@
 #include "lexer/lexer.h"
 
 #include <fstream>
+#include <sstream>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef ERROR
+#undef WARN
+#else
+#include <unistd.h>
+#endif
 
 using namespace std;
 
@@ -64,7 +76,30 @@ bool Elica::Core::createProject(string rootPath, const string &projectName, cons
             managerFile << "{\n"
                         << "    \"project\": \"" << projectName << "\",\n"
                         << "    \"version\": \"" << version << "\",\n"
-                        << "    \"enter\": \"main.ely\"\n"
+                        << "    \"enter\": \"main.ely\",\n"
+                        << "    \"language\": {\n"
+                        << "        \"c\": \"17\",\n"
+                        << "        \"cpp\": \"20\"\n"
+                        << "    },\n"
+                        << "    \"requirements\": {\n"
+                        << "        \"file\": \"\",\n"
+                        << "        \"json\": \"1.0.0\"\n"
+                        << "    },\n"
+                        << "    \"target\": \"native\",\n"
+                        << "    \"targets\": {\n"
+                        << "        \"windows-x64\": {\n"
+                        << "            \"os\": \"windows\",\n"
+                        << "            \"arch\": \"x86_64\",\n"
+                        << "            \"triple\": \"x86_64-w64-mingw32\",\n"
+                        << "            \"libSuffix\": \".dll\"\n"
+                        << "        },\n"
+                        << "        \"linux-x64\": {\n"
+                        << "            \"os\": \"linux\",\n"
+                        << "            \"arch\": \"x86_64\",\n"
+                        << "            \"triple\": \"x86_64-linux-gnu\",\n"
+                        << "            \"libSuffix\": \".so\"\n"
+                        << "        }\n"
+                        << "    }\n"
                         << "}\n";
             if (!managerFile) {
                 printDiagnostic(Diagnostic(Diagnostic::ERROR, manager, 0,
@@ -134,4 +169,107 @@ vector<Elica::Core::Error> Elica::Core::checkFileForIDE(const fs::path &root) {
         result.push_back(d);
     }
     return result;
+}
+
+namespace {
+
+fs::path executablePathImpl() {
+    std::error_code ec;
+#ifdef _WIN32
+    std::wstring buf;
+    buf.resize(32768);
+    DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (n > 0 && n < buf.size()) {
+        buf.resize(n);
+        return fs::path(buf);
+    }
+#else
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return fs::path(buf);
+    }
+#endif
+    return fs::current_path(ec);
+}
+
+} // namespace
+
+fs::path Elica::Core::getExecutablePath() {
+    std::error_code ec;
+    fs::path p = executablePathImpl();
+    fs::path canon = fs::weakly_canonical(p, ec);
+    return ec ? p : canon;
+}
+
+fs::path Elica::Core::getCompilerRoot() {
+    fs::path dir = getExecutablePath().parent_path();
+    if (dir.filename() == "bin" || dir.filename() == "build")
+        return dir.parent_path();
+    return dir;
+}
+
+std::vector<fs::path> Elica::Core::getRuntimeIncludeDirs() {
+    const fs::path root = getCompilerRoot();
+    const std::vector<fs::path> candidates = {
+        // Preferred vendor tree: <compiler>/runtime/elysquare/...
+        root / "runtime" / "elysquare" / "lowcode" / "include",
+        root / "runtime" / "elysquare" / "backend" / "include",
+        root / "runtime" / "elysquare" / "external" / "boost_context" / "include",
+        root / "runtime" / "elysquare",
+        // Directly copied runtime tree: <compiler>/runtime/...
+        root / "runtime" / "include",
+        root / "runtime" / "lowcode" / "include",
+        root / "runtime" / "backend" / "include",
+        root / "runtime",
+        // Bundled C++ standard library (libc++ / libstdc++ headers)
+        root / "toolchain" / "libcxx" / "include",
+        root / "toolchain" / "libc++" / "include",
+        root / "libcxx" / "include",
+        // Compiler-adjacent lowcode/backend tree (useful during development)
+        root / "lowcode" / "include",
+        root / "backend" / "include",
+    };
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (const auto &c : candidates) {
+        if (fs::is_directory(c, ec) && !ec) {
+            auto canon = fs::weakly_canonical(c, ec);
+            fs::path p = ec ? c : canon;
+            bool dup = false;
+            for (const auto &x : out) if (x == p) { dup = true; break; }
+            if (!dup) out.push_back(p);
+        }
+    }
+    return out;
+}
+
+fs::path Elica::Core::getGlobalModulesDir() {
+    return getCompilerRoot() / "modules";
+}
+
+std::string Elica::Core::getHostTargetName() {
+    std::string os;
+#if defined(_WIN32)
+    os = "windows";
+#elif defined(__APPLE__)
+    os = "macos";
+#else
+    os = "linux";
+#endif
+    std::string arch;
+#if defined(_M_X64) || defined(__x86_64__) || defined(__amd64__)
+    arch = "x86_64";
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    arch = "arm64";
+#elif defined(_M_IX86) || defined(__i386__)
+    arch = "x86";
+#elif defined(__arm__)
+    arch = "arm";
+#else
+    arch = "unknown";
+#endif
+    if (arch == "x86_64") arch = "x64";
+    return os + "-" + arch;
 }

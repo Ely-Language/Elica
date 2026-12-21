@@ -28,6 +28,7 @@ private:
 
     bool addFileIfNew(const fs::path &file);
     bool visitFile(const fs::path &file);
+    void collectRuntimeCodebase();
 
     void scanImports(const fs::path &file, const std::string &source);
     void scanIncludes(const std::string &masked, const fs::path &fromFile);

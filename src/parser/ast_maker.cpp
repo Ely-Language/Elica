@@ -454,6 +454,9 @@ ExprPtr toExprImpl(const ParseNode &n, const Ctx &ctx) {
             if (callee->kind == Expr::IDENT) {
                 std::string targs = collectTemplateArgs(*n.children[2], ctx);
                 callee->text = callee->text + "<" + targs + ">";
+            } else if (callee->kind == Expr::MEMBER && !callee->members.empty()) {
+                std::string targs = collectTemplateArgs(*n.children[2], ctx);
+                callee->members.back() += "<" + targs + ">";
             }
             e->callee = callee;
             e->args = toArgs(*n.children[5], ctx);
@@ -673,8 +676,7 @@ ExprPtr prepareDictInit(ExprPtr lit) {
     lit->isInitList = true;
     for (auto &[k, v] : lit->dictItems) {
         if (!k) continue;
-        if (k->kind == Expr::IDENT || k->kind == Expr::INT_LIT ||
-            k->kind == Expr::FLT_LIT) {
+        if (k->kind == Expr::IDENT) {
             auto ks = Expr::make(Expr::STR_LIT, k->text, k->pos);
             ks->origin = k->origin;
             k = ks;
@@ -760,6 +762,38 @@ std::vector<StmtPtr> toStmtsImpl(const ParseNode &n, const Ctx &ctx) {
     if (s == "expr_stmt") {
         auto st = makeStmt(Stmt::EXPR_STMT, n);
         st->expr = toExpr(*ctx.expect(n, 0), ctx);
+        // Earley may prefer the expression derivation of `Box<Cat> value = ...`
+        // as `((Box < Cat) > value) = ...`. Recover declaration form.
+        if (st->expr) {
+            auto typeName = [&](const Expr &e, auto &&self) -> std::string {
+                if (e.kind == Expr::IDENT) return e.text;
+                if (e.kind == Expr::MEMBER && e.base && !e.members.empty())
+                    return self(*e.base, self) + "::" + e.members.front();
+                return {};
+            };
+            auto makeGenericVar = [&](const Expr &gt, ExprPtr init) -> StmtPtr {
+                auto opOf = [](const Expr &e) { return e.op.empty() ? e.text : e.op; };
+                if (gt.kind != Expr::BINARY || opOf(gt) != ">" || !gt.lhs || !gt.rhs ||
+                    gt.rhs->kind != Expr::IDENT) return nullptr;
+                const Expr &lt = *gt.lhs;
+                if (lt.kind != Expr::BINARY || opOf(lt) != "<" || !lt.lhs || !lt.rhs)
+                    return nullptr;
+                const std::string base = typeName(*lt.lhs, typeName);
+                const std::string arg = typeName(*lt.rhs, typeName);
+                if (base.empty() || arg.empty()) return nullptr;
+                auto v = makeStmt(Stmt::VAR_DECL, n);
+                v->type.words.push_back(base + "<" + arg + ">");
+                v->name = gt.rhs->text;
+                v->initExpr = init;
+                return v;
+            };
+            if (st->expr->kind == Expr::ASSIGN && st->expr->target && st->expr->value) {
+                if (auto v = makeGenericVar(*st->expr->target, st->expr->value))
+                    return {v};
+            } else if (auto v = makeGenericVar(*st->expr, nullptr)) {
+                return {v};
+            }
+        }
         if (st->expr && st->expr->kind == Expr::ASSIGN && st->expr->value) {
             if (st->expr->value->kind == Expr::DICT_LIT)
                 st->expr->value = prepareDictInit(st->expr->value);
@@ -771,6 +805,17 @@ std::vector<StmtPtr> toStmtsImpl(const ParseNode &n, const Ctx &ctx) {
     if (s == "block") {
         auto st = makeStmt(Stmt::BLOCK, n);
         st->body = toStmts(*ctx.expect(n, 1), ctx);   // stmt_list
+        if (n.children.size() >= 4) {
+            const ParseNode *tailExpr = ctx.child(n, 2);
+            if (tailExpr && tailExpr->symbol != "}") {
+                auto e = toExpr(*tailExpr, ctx);
+                if (e) {
+                    auto es = makeStmt(Stmt::EXPR_STMT, *tailExpr);
+                    es->expr = e;
+                    st->body.push_back(es);
+                }
+            }
+        }
         return {st};
     }
     if (s == "stmt_list") {
@@ -1095,6 +1140,17 @@ std::vector<DeclPtr> toDeclsImpl(const ParseNode &n, const Ctx &ctx) {
     }
     if (s == "access_spec") return {};   // public:/private:/protected: — no node for now
 
+    // ---- top-level native block (parsed later by Clang) --------------------
+    if (s == "cpp_code") {
+        auto d = std::make_shared<Decl>();
+        d->kind = Decl::NATIVE_BLOCK;
+        const std::string full = leafText(n, ctx);
+        d->nativeLang = (full.rfind("<cppCode>", 0) == 0) ? "cpp" : "c";
+        d->nativeCode = full;
+        out.push_back(d);
+        return out;
+    }
+
     // ---- using --------------------------------------------------------------
     if (s == "using_decl") {
         auto d = std::make_shared<Decl>();
@@ -1169,15 +1225,16 @@ std::vector<DeclPtr> toDeclsImpl(const ParseNode &n, const Ctx &ctx) {
         d->modifiers = collectMods(*ctx.expect(n, 0), ctx);
         d->ret = toType(*ctx.expect(n, 1), ctx);
         
-        size_t nameIdx = ely ? 3 : 2;
-        size_t paramsIdx = ely ? 6 : 4;  // сдвинуто из-за ely_template_params
+        const bool hasFuncKw = ely && ctx.child(n, 2) && ctx.child(n, 2)->symbol == "func";
+        size_t nameIdx = ely ? (hasFuncKw ? 3 : 2) : 2;
+        size_t paramsIdx = ely ? (hasFuncKw ? 6 : 5) : 4;  // сдвинуто из-за ely_template_params
         
         const ParseNode *nameNode = ctx.expect(n, nameIdx);
         d->name = leafText(*nameNode, ctx);
         
         // Extract template params for Ely
         if (ely) {
-            const ParseNode *tpl = ctx.child(n, 4);  // ely_template_params
+            const ParseNode *tpl = ctx.child(n, hasFuncKw ? 4 : 3);  // ely_template_params
             if (tpl && !tpl->children.empty()) {
                 collectTemplateParamNames(*tpl, ctx, d->templateParams);
             }
@@ -1282,16 +1339,26 @@ std::vector<DeclPtr> toDeclsImpl(const ParseNode &n, const Ctx &ctx) {
         auto d = std::make_shared<Decl>();
         d->kind = Decl::CLASS;
         d->modifiers = collectMods(*ctx.expect(n, 0), ctx);
-        d->name = leafText(*ctx.expect(n, 2), ctx);
+        const bool leadingBase = ctx.child(n, 2) && ctx.child(n, 2)->symbol == "class";
+        if (leadingBase) {
+            const ParseNode *bn = ctx.child(n, 1);
+            std::string b = idPathText(*bn, ctx);
+            if (!b.empty()) {
+                d->bases.push_back(b);
+                d->baseAccesses.push_back("public");
+                d->baseName = b;
+            }
+        }
+        d->name = leafText(*ctx.expect(n, leadingBase ? 3 : 2), ctx);
         
         // Extract template params
-        const ParseNode *tpl = ctx.child(n, 3);  // ely_template_params
+        const ParseNode *tpl = ctx.child(n, leadingBase ? 4 : 3);  // ely_template_params
         if (tpl && !tpl->children.empty()) {
             collectTemplateParamNames(*tpl, ctx, d->templateParams);
         }
         
-        // ely_class_bases at index 4 (сдвинуто)
-        const ParseNode *bases = ctx.child(n, 4);
+        // ely_class_bases at index 4 (normal) or 5 (leading base)
+        const ParseNode *bases = ctx.child(n, leadingBase ? 5 : 4);
         if (bases && !bases->children.empty()) {
             const ParseNode *bl = ctx.expect(*bases, 1);
             auto collectBases = [&](auto &&self, const ParseNode &node) -> void {
@@ -1303,14 +1370,22 @@ std::vector<DeclPtr> toDeclsImpl(const ParseNode &n, const Ctx &ctx) {
                 if (node.symbol == "ely_base") {
                     const ParseNode *name = node.children.back().get();
                     std::string b = (name->symbol == "id_path") ? idPathText(*name, ctx) : leafText(*name, ctx);
-                    if (!b.empty()) d->bases.push_back(b);
+                    std::string access = "public";
+                    if (!node.children.empty()) {
+                        const std::string a = node.children.front()->symbol;
+                        if (a == "public" || a == "protected" || a == "private") access = a;
+                    }
+                    if (!b.empty()) {
+                        d->bases.push_back(b);
+                        d->baseAccesses.push_back(access);
+                    }
                 }
             };
             collectBases(collectBases, *bl);
             if (!d->bases.empty()) d->baseName = d->bases.front();
         }
         
-        const ParseNode *members = ctx.child(n, 6);  // сдвинуто из-за template params
+        const ParseNode *members = ctx.child(n, leadingBase ? 7 : 6);  // сдвинуто из-за template params
         if (members) d->members = toDecls(*members, ctx);
         out.push_back(d);
         return out;
@@ -1357,7 +1432,16 @@ std::vector<DeclPtr> toDeclsImpl(const ParseNode &n, const Ctx &ctx) {
                         std::string b = (name->symbol == "id_path")
                             ? idPathText(*name, ctx)
                             : leafText(*name, ctx);
-                        if (!b.empty()) d->bases.push_back(b);
+                        std::string access = d->isStruct ? "public" : "private";
+                        for (const auto &ch : node.children) {
+                            const std::string a = ch ? ch->symbol : std::string();
+                            if (a == "public" || a == "protected" || a == "private")
+                                access = a;
+                        }
+                        if (!b.empty()) {
+                            d->bases.push_back(b);
+                            d->baseAccesses.push_back(access);
+                        }
                     }
                 };
                 collectBases(collectBases, *bl);
@@ -1538,10 +1622,45 @@ std::vector<Lex::Token> collapseNativeBlocks(
             ++j;
         }
         // j is at the closing RBRACE (never consumed)
+        // Reconstruct the block body preserving source lines/spacing as far as
+        // token positions allow.  This matters for Clang: `#include <x>` must
+        // stay `#include <x>`, not become `# include < x >`.
         std::string raw;
         for (size_t k = i + 1; k < j; ++k) {
-            if (k > i + 1) raw += ' ';
-            raw += tokens[k].lexeme;
+            const auto &tk = tokens[k];
+            if (k > i + 1) {
+                const auto &pv = tokens[k - 1];
+                size_t prevNewlines = 0;
+                for (char ch : pv.lexeme) if (ch == '\n') ++prevNewlines;
+                const long prevEndLine = static_cast<long>(pv.position.line) +
+                                         static_cast<long>(prevNewlines);
+                const long curLine = static_cast<long>(tk.position.line);
+                if (tk.position.line > 0 && curLine > prevEndLine) {
+                    const long nl = curLine - prevEndLine;
+                    raw.append(static_cast<size_t>(std::min<long>(nl, 64)), '\n');
+                    if (tk.position.column > 1)
+                        raw.append(static_cast<size_t>(std::min<size_t>(tk.position.column - 1, 200)), ' ');
+                } else if (tk.position.column > 0 && pv.position.column > 0 &&
+                           prevNewlines == 0) {
+                    const long prevEndCol = static_cast<long>(pv.position.column) +
+                                            static_cast<long>(pv.lexeme.size());
+                    const long curCol = static_cast<long>(tk.position.column);
+                    if (curCol > prevEndCol)
+                        raw.append(static_cast<size_t>(std::min<long>(curCol - prevEndCol, 200)), ' ');
+                } else {
+                    raw += ' ';
+                }
+            }
+            std::string lex = tk.lexeme;
+            if (std::holds_alternative<Lex::CommonToken>(tk.type)) {
+                const auto ct = std::get<Lex::CommonToken>(tk.type);
+                if (ct == Lex::CommonToken::STR_LITERAL ||
+                    ct == Lex::CommonToken::MULTILINE_STR_LITERAL)
+                    lex = "\"" + lex + "\"";
+                else if (ct == Lex::CommonToken::CHAR_LITERAL)
+                    lex = "'" + lex + "'";
+            }
+            raw += lex;
         }
         Lex::Token collapsed(Lex::TokenVariant(Lex::CommonToken::NATIVE_CODE),
                              "<" + lang + "Code>" + raw, t.position);
@@ -1852,7 +1971,9 @@ void buildProjectInit(
                                      && init.callee->text == d->name);
             if (isCtorCall) continue;
 
-            if (d->ret.isConst) continue;
+            bool isConstVar = d->ret.isConst;
+            for (const auto &mod : d->modifiers) if (mod == "const") isConstVar = true;
+            if (isConstVar) continue;
 
             auto stmts = lowerTopInit(d->name, d->ret, d->initExpr);
             initStmts.insert(initStmts.end(), stmts.begin(), stmts.end());
@@ -1930,7 +2051,7 @@ std::shared_ptr<Program> buildProgram(
         for (const auto &x : d.modifiers) if (x == m) return true;
         return false;
     };
-    struct WaitField { TypeRef type; std::string name; ExprPtr def;
+    struct WaitField { TypeRef type; std::string name; ExprPtr def; std::string owner;
                        bool wait = false, unwait = false, temp = false; };
     std::function<void(const Decl &, std::set<std::string> &, std::vector<WaitField> &)>
     collectFields = [&](const Decl &cls, std::set<std::string> &seen, std::vector<WaitField> &out) {
@@ -1952,9 +2073,20 @@ std::shared_ptr<Program> buildProgram(
             wf.type = m->ret;
             wf.name = m->name;
             wf.def = m->initExpr;
+            wf.owner = cls.name;
             wf.wait = isWait;
             wf.unwait = isUnwait && !isWait;
             wf.temp = hasMod(*m, "temp");
+            if (wf.unwait) {
+                // `unwait` redeclares a wait field from an ancestor and removes
+                // its constructor request; replace the inherited wait entry.
+                out.erase(std::remove_if(out.begin(), out.end(),
+                                         [&](const WaitField &prev) {
+                                             return prev.name == wf.name &&
+                                                    (prev.wait || prev.unwait);
+                                         }),
+                          out.end());
+            }
             out.push_back(std::move(wf));
         }
     };
@@ -1989,8 +2121,9 @@ std::shared_ptr<Program> buildProgram(
                     for (const auto &f : ordered) {
                         ctor->params.emplace_back(f.type, f.name);
                         ctor->defaultArgs.push_back(f.def);
-                        // temp = constructor-only stack value: parameter only, not a member
-                        if (f.temp) continue;
+                        // temp = constructor-only stack value: parameter only, not a member.
+                        // Inherited fields are initialized by the base constructor.
+                        if (f.temp || f.owner != d->name) continue;
                         // this.<f> = <f>;
                         auto tgt = Expr::make(Expr::MEMBER, ".", f.def ? f.def->pos : d->pos);
                         tgt->origin = d->origin;
@@ -2013,7 +2146,7 @@ std::shared_ptr<Program> buildProgram(
                     }
                     // plain initialized fields: `this.<field> = <initExpr>;`
                     for (const auto &f : fields) {
-                        if (f.wait || f.unwait || !f.def || f.temp) continue;
+                        if (f.wait || f.unwait || !f.def || f.temp || f.owner != d->name) continue;
                         auto tgt = Expr::make(Expr::MEMBER, ".", f.def->pos);
                         tgt->base = Expr::make(Expr::THIS, "this", d->pos);
                         tgt->base->origin = d->origin;
@@ -2031,7 +2164,7 @@ std::shared_ptr<Program> buildProgram(
                     }
                     // unwait fields: assign their initializer/default in ctor
                     for (const auto &f : fields) {
-                        if (!f.unwait) continue;
+                        if (!f.unwait || f.owner != d->name) continue;
                         auto tgt = Expr::make(Expr::MEMBER, ".", d->pos);
                         tgt->base = Expr::make(Expr::THIS, "this", d->pos);
                         tgt->base->origin = d->origin;
@@ -2336,7 +2469,9 @@ void printDecl(std::ostream &os, const Decl &d, int depth) {
             return;
         case Decl::CLASS:
         case Decl::STRUCT:
-            os << pad << (d.isStruct ? "struct " : "class ") << d.name;
+            os << pad;
+            for (const auto &m : d.modifiers) if (!m.empty()) os << m << " ";
+            os << (d.isStruct ? "struct " : "class ") << d.name;
             if (!d.templateParams.empty()) {
                 os << "<";
                 for (size_t i = 0; i < d.templateParams.size(); ++i) {
@@ -2345,7 +2480,15 @@ void printDecl(std::ostream &os, const Decl &d, int depth) {
                 }
                 os << ">";
             }
-            if (!d.baseName.empty()) os << " : " << d.baseName;
+            if (!d.bases.empty()) {
+                os << " : ";
+                for (size_t i = 0; i < d.bases.size(); ++i) {
+                    if (i) os << ", ";
+                    os << d.bases[i];
+                }
+            } else if (!d.baseName.empty()) {
+                os << " : " << d.baseName;
+            }
             os << " {\n";
             for (const auto &m : d.members) printDecl(os, *m, depth + 1);
             os << pad << "}\n";
@@ -2377,6 +2520,8 @@ void printDecl(std::ostream &os, const Decl &d, int depth) {
             return;
         case Decl::ALIAS:
             os << pad << "using " << d.name << " = " << d.aliasType.toString() << ";\n"; return;
+        case Decl::NATIVE_BLOCK:
+            os << pad << "<" << d.nativeLang << "Code> " << d.nativeCode << "\n"; return;
     }
 }
 

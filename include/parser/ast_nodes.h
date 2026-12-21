@@ -158,7 +158,8 @@ struct Stmt {
 struct Decl {
     enum Kind {
         FUNCTION, VARIABLE, CLASS, STRUCT, NAMESPACE, TYPEDEF, ENUM,
-        USING, INCLUDE, TEMPLATE, EXTERN_BLOCK, ALIAS, OPERATOR
+        USING, INCLUDE, TEMPLATE, EXTERN_BLOCK, ALIAS, OPERATOR,
+        NATIVE_BLOCK
     } kind;
     ::Elica::Core::Position pos;
     ::Elica::Parsing::Origin origin;
@@ -168,6 +169,9 @@ struct Decl {
     ExprPtr initExpr;
     // native preprocessor macro body (kept as raw text; NEVER expanded in Ely)
     std::string macroBody;
+    // Top-level cppCode/cCode block kept for Clang synthetic-TU parsing.
+    std::string nativeLang;   // "cpp" | "c"
+    std::string nativeCode;   // includes the <cppCode>/<cCode> marker
 
     // function
     TypeRef ret;
@@ -183,7 +187,8 @@ struct Decl {
     // class/struct
     bool isStruct = false;
     std::string baseName;                                  // `: public Base` (legacy single)
-    std::vector<std::string> bases;                        // all direct bases, e.g. {"Base1","Base2"}
+    std::vector<std::string> bases;
+    std::vector<std::string> baseAccesses;                        // all direct bases, e.g. {"Base1","Base2"}
     std::vector<std::shared_ptr<Decl>> members;
 
     // using / include

@@ -64,6 +64,7 @@ struct SymbolInfo {
     bool hasInitializer = false;      // class field has an initializer expression
     bool isConst = false;
     bool isAbstract = false;
+    bool initialized = false;         // during fixing the bug with const
 };
 
 struct FunctionEffects {

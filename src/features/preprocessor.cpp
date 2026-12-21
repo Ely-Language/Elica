@@ -409,6 +409,23 @@ string Preprocessor::expandTextMacros(const string &source, const fs::path &file
     const int maxIterations = 100;
     int iterations = 0;
     bool lastRoundChanged = false;
+    size_t hygieneSeq = 0;
+    auto hygienize = [&](std::string body) {
+        const std::string prefix = "__ELICA_HYG_";
+        const std::string suffix = "__";
+        const std::string id = std::to_string(++hygieneSeq);
+        size_t pos = 0;
+        while ((pos = body.find(prefix, pos)) != std::string::npos) {
+            const size_t nameStart = pos + prefix.size();
+            const size_t nameEnd = body.find(suffix, nameStart);
+            if (nameEnd == std::string::npos) break;
+            const std::string original = body.substr(nameStart, nameEnd - nameStart);
+            const std::string replacement = "___ely_m" + id + "_" + original;
+            body.replace(pos, nameEnd + suffix.size() - pos, replacement);
+            pos += replacement.size();
+        }
+        return body;
+    };
 
     while (iterations < maxIterations) {
         iterations++;
@@ -509,13 +526,14 @@ string Preprocessor::expandTextMacros(const string &source, const fs::path &file
                         }
                     }
 
+                    body = hygienize(std::move(body));
                     processed.replace(pos, totalLen, body);
                     pos += body.size();
                     anyThisRound = true;
                     matched = true;
                     break;
                 } else {
-                    const string &body = macro.getBody();
+                    string body = hygienize(macro.getBody());
                     processed.replace(pos, name.size(), body);
                     pos += body.size();
                     anyThisRound = true;

@@ -16,6 +16,10 @@ struct TypeInfoGenOptions {
     // Optional include with the generated C++ definitions of the user types.
     // May be a path, or already quoted / in angle brackets.
     std::string typesInclude;
+    // Emit direct offsetof/sizeof references. Generated TUs are compiled with
+    // Clang's -fno-access-control (Ely has no access control), so this also
+    // works for fields declared protected/private.
+    bool useHelperAccessors = false;
 };
 
 struct GeneratedTypeInfo {

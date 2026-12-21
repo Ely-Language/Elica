@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "features/toolchain.h"
+#include "core/utils.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -67,6 +69,12 @@ void Toolchain::runProbe(::Elica::Lexer::LexerLanguage lang,
         fs::path p(dir);
         std::error_code ec;
         if (fs::is_directory(p, ec) && !ec) out.push_back(p);
+    }
+
+    // Bundled runtime / standard-library headers next to the compiler.
+    for (const auto &p : Elica::Core::getRuntimeIncludeDirs()) {
+        if (std::find(out.begin(), out.end(), p) == out.end())
+            out.push_back(p);
     }
 }
 

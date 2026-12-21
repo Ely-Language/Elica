@@ -172,7 +172,7 @@ string MacroParser::applyHygiene(
             size_t start = i;
             while (i < n && !isProtected(i) && isIdentChar(body[i])) i++;
             const string ident = body.substr(start, i - start);
-            if (localNames.count(ident)) result += "___" + ident;
+            if (localNames.count(ident)) result += "__ELICA_HYG_" + ident + "__";
             else                          result += ident;
         } else {
             result += body[i++];

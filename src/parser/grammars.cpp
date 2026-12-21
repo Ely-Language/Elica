@@ -246,6 +246,7 @@ void addSharedStatementRules(Grammar &g) {
 
     g.addRule("expr_stmt", {"expr", ";"});
     g.addRule("block", {"{", "stmt_list", "}"});
+g.addRule("block", {"{", "stmt_list", "expr", "}"});
     g.addRule("stmt_list", {"stmt_list", "stmt"});
     g.addRule("stmt_list", {});
     g.addRule("if_stmt", {"if", "(", "expr", ")", "stmt"});
@@ -359,6 +360,11 @@ void addSharedStatementRules(Grammar &g) {
     g.addRule("ely_func_decl", {"ely_mods", "type", "func", "id", "ely_template_params", "(", "param_list", ")", ";"});
     g.addRule("ely_func_decl", {"ely_mods", "type", "func", "id", "ely_template_params", "(", "param_list", ")", "const", "block"});
     g.addRule("ely_func_decl", {"ely_mods", "type", "func", "id", "ely_template_params", "(", "param_list", ")", "const", ";"});
+    // Compact method syntax (without the optional `func` keyword).
+    g.addRule("ely_func_decl", {"ely_mods", "type", "id", "ely_template_params", "(", "param_list", ")", "block"});
+    g.addRule("ely_func_decl", {"ely_mods", "type", "id", "ely_template_params", "(", "param_list", ")", ";"});
+    g.addRule("ely_func_decl", {"ely_mods", "type", "id", "ely_template_params", "(", "param_list", ")", "const", "block"});
+    g.addRule("ely_func_decl", {"ely_mods", "type", "id", "ely_template_params", "(", "param_list", ")", "const", ";"});
     
     g.addRule("ely_mods", {"ely_mods", "ely_mod"});
     g.addRule("ely_mods", {});
@@ -376,6 +382,8 @@ void addSharedStatementRules(Grammar &g) {
 
     
     g.addRule("ely_class_decl", {"ely_mods", "class", "id", "ely_template_params", "ely_class_bases", "{", "ely_class_members", "}"});
+    // Ely also allows placing a single base before `class`: `Base class Derived { ... }`.
+    g.addRule("ely_class_decl", {"ely_mods", "id_path", "class", "id", "ely_template_params", "ely_class_bases", "{", "ely_class_members", "}"});
     g.addRule("ely_class_bases", {":", "ely_base_list"});
     g.addRule("ely_class_bases", {});
     g.addRule("ely_base_list", {"ely_base_list", ",", "ely_base"});

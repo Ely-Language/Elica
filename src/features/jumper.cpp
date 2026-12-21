@@ -11,7 +11,7 @@
 #include "core/collector.h"
 #include "nlohmann/json.hpp"
 
-#define DEBUG
+// #define DEBUG
 
 using namespace std;
 namespace fs = filesystem;
@@ -368,6 +368,10 @@ fs::path Jumper::resolveModuleDir(const string &moduleName,
     const fs::path local = project.getRootDir() / "modules" / moduleName;
     if (fs::exists(local) && fs::is_directory(local)) return local;
 
+    // 1.5. compiler-global modules/ (libely, IO, package-manager installs)
+    const fs::path global = Elica::Core::getGlobalModulesDir() / moduleName;
+    if (fs::exists(global) && fs::is_directory(global)) return global;
+
     // 2. walk-up from the current file (any ancestor's modules/<name>)
     fs::path walker = fromFile.parent_path();
     while (!walker.empty()) {
@@ -529,7 +533,47 @@ bool Jumper::jumpFrom(const fs::path &entry) {
         return true;
     }
     addFileIfNew(entry);
+    collectRuntimeCodebase();
     return true;
+}
+
+// Include the compiler-adjacent ElySquare runtime in the project codebase.
+// Runtime files are kept in dedicated runtimeSource/Header lists: they are
+// consumed by codegen/linking, not re-parsed as user native modules.
+void Jumper::collectRuntimeCodebase() {
+    std::error_code ec;
+    fs::path root = Elica::Core::getCompilerRoot() / "runtime" / "elysquare";
+    if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) {
+        root = Elica::Core::getCompilerRoot() / "runtime";
+        if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) return;
+        cerr << "runtime not found" << endl;
+    }
+    std::vector<fs::path> headers, sources;
+    for (const auto &entry : fs::recursive_directory_iterator(root, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        const fs::path p = entry.path();
+        // Skip VCS metadata if the runtime was copied as a nested repo.
+        const std::string rel = fs::relative(p, root, ec).generic_string();
+        if (ec || rel.rfind(".git/", 0) == 0) continue;
+        const std::string ext = p.extension().string();
+        if (ext == ".h" || ext == ".hpp") headers.push_back(p);
+        else if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx")
+            sources.push_back(p);
+    }
+    std::sort(headers.begin(), headers.end());
+    std::sort(sources.begin(), sources.end());
+    std::error_code relEc;
+    for (const auto &p : headers) {
+        project.addRuntimeFile(p, true);
+        cout << "  runtime header: "
+             << fs::relative(p, root, relEc).generic_string() << "\n";
+    }
+    for (const auto &p : sources) {
+        project.addRuntimeFile(p, false);
+        cout << "  runtime source: "
+             << fs::relative(p, root, relEc).generic_string() << "\n";
+    }
 }
 
 bool Jumper::jumpAll() {
