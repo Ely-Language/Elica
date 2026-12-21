@@ -223,10 +223,6 @@ std::vector<fs::path> Elica::Core::getRuntimeIncludeDirs() {
         root / "runtime" / "lowcode" / "include",
         root / "runtime" / "backend" / "include",
         root / "runtime",
-        // Bundled C++ standard library (libc++ / libstdc++ headers)
-        root / "toolchain" / "libcxx" / "include",
-        root / "toolchain" / "libc++" / "include",
-        root / "libcxx" / "include",
         // Compiler-adjacent lowcode/backend tree (useful during development)
         root / "lowcode" / "include",
         root / "backend" / "include",

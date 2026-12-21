@@ -3,91 +3,74 @@
 #include "core/utils.h"
 
 #include <algorithm>
-#include <cstdio>
-#include <cstring>
-#include <iostream>
-#include <sstream>
 
 namespace fs = std::filesystem;
 
 namespace Elica::Features {
+namespace {
 
-Toolchain::Toolchain(std::string compilerPath, std::string compilerType)
-    : path_(std::move(compilerPath)), type_(std::move(compilerType)) {
-    if (path_.empty()) path_ = "g++";
-    if (type_.empty()) type_ = "g++";
+std::string normalizeTargetName(std::string name) {
+    if (name.empty() || name == "native")
+        name = Elica::Core::getHostTargetName();
+    if (name == "linux-x64-musl") return "linux-x64";
+    if (name == "linux-arm64-musl") return "linux-arm64";
+    if (name == "windows-x64" || name == "x86_64-w64-windows-gnu" ||
+        name == "x86_64-pc-windows-gnu" || name == "x86_64-w64-mingw32")
+        return "windows-x64";
+    if (name == "windows-arm64" || name == "aarch64-w64-windows-gnu" ||
+        name == "aarch64-pc-windows-gnu" || name == "aarch64-w64-mingw32")
+        return "windows-arm64";
+    if (name == "linux-x64" || name == "x86_64-unknown-linux-musl")
+        return "linux-x64";
+    if (name == "linux-arm64" || name == "aarch64-unknown-linux-musl")
+        return "linux-arm64";
+    return Elica::Core::getHostTargetName();
 }
 
-void Toolchain::runProbe(::Elica::Lexer::LexerLanguage lang,
-                         std::vector<fs::path> &out) {
-    const char *xlang = (lang == ::Elica::Lexer::LexerLanguage::C) ? "c" : "c++";
-    // `-` tells the compiler to read the program from stdin; without
-    // redirecting stdin it would block forever waiting for EOF.
-    // popen() goes through the platform shell, so use the OS null device.
-#ifdef _WIN32
-    const char *nullDev = "NUL";
-#else
-    const char *nullDev = "/dev/null";
-#endif
-    const std::string cmd =
-        "\"" + path_ + "\" -E -x " + xlang + " -v - < " + nullDev + " 2>&1";
+std::string tripleForTarget(const std::string &target) {
+    if (target == "windows-x64") return "x86_64-w64-windows-gnu";
+    if (target == "windows-arm64") return "aarch64-w64-windows-gnu";
+    if (target == "linux-x64") return "x86_64-unknown-linux-musl";
+    if (target == "linux-arm64") return "aarch64-unknown-linux-musl";
+    return "x86_64-w64-windows-gnu";
+}
 
-    std::string all;
-    FILE *pipe = popen(cmd.c_str(), "r");
-    if (!pipe) return;
-    char buf[4096];
-    // Safety net: never read forever — a hanging compiler must not hang the
-    // whole pipeline. The probe output is small (<64 KiB), so cap the read.
-    size_t total = 0;
-    while (fgets(buf, sizeof(buf), pipe) && total < (1u << 20)) {
-        all += buf;
-        total += strlen(buf);
-    }
-    pclose(pipe);
+} // namespace
 
-    bool inSearch = false;
-    std::istringstream ss(all);
-    std::string line;
-    while (std::getline(ss, line)) {
-        if (line.find("search starts here:") != std::string::npos) {
-            inSearch = true;
-            continue;
-        }
-        if (inSearch && line.find("End of search list.") != std::string::npos) break;
-        if (!inSearch) continue;
+Toolchain::Toolchain(std::string compilerPath, std::string compilerType,
+                     std::string target)
+    : path_(std::move(compilerPath)), type_(std::move(compilerType)) {
+    target_ = normalizeTargetName(std::move(target));
+    triple_ = tripleForTarget(target_);
+    const fs::path sdk = Elica::Core::getCompilerRoot() / "runtime" / "SSDK";
+    const fs::path targetRoot = sdk / "targets" / target_;
+    resourceDir_ = sdk / "resource" / "clang" / "22";
 
-        // trim
-        size_t b = line.find_first_not_of(" \t");
-        if (b == std::string::npos) continue;
-        size_t e = line.find_last_not_of(" \t");
-        if (e == std::string::npos) continue;
-        std::string dir = line.substr(b, e - b + 1);
+    // C++ headers: libc++ first, then Clang resource headers, then C headers.
+    dirsCpp_.push_back(targetRoot / "include" / "c++" / "v1");
+    dirsCpp_.push_back(resourceDir_ / "include");
+    dirsCpp_.push_back(targetRoot / "include");
+    // C headers: Clang resource headers first, then target C headers.
+    dirsC_.push_back(resourceDir_ / "include");
+    dirsC_.push_back(targetRoot / "include");
 
-        if (dir.find("(framework directory)") != std::string::npos) continue;
-        if (dir.find("ignoring") != std::string::npos) continue;
-
-        fs::path p(dir);
-        std::error_code ec;
-        if (fs::is_directory(p, ec) && !ec) out.push_back(p);
-    }
-
-    // Bundled runtime / standard-library headers next to the compiler.
+    // Runtime headers (ElySquare, Boost.Context) are needed when native
+    // declarations refer to them during AST extraction.
     for (const auto &p : Elica::Core::getRuntimeIncludeDirs()) {
-        if (std::find(out.begin(), out.end(), p) == out.end())
-            out.push_back(p);
+        if (std::find(dirsCpp_.begin(), dirsCpp_.end(), p) == dirsCpp_.end())
+            dirsCpp_.push_back(p);
+        if (std::find(dirsC_.begin(), dirsC_.end(), p) == dirsC_.end())
+            dirsC_.push_back(p);
     }
 }
 
 const std::vector<fs::path> &Toolchain::includeDirs(
     ::Elica::Lexer::LexerLanguage lang) {
-    std::vector<fs::path> &target =
-        (lang == ::Elica::Lexer::LexerLanguage::C) ? dirsC_ : dirsCpp_;
-    if (target.empty()) runProbe(lang, target);
-    return target;
+    return (lang == ::Elica::Lexer::LexerLanguage::C) ? dirsC_ : dirsCpp_;
 }
 
 fs::path Toolchain::resolveInclude(const std::string &name,
-                                  ::Elica::Lexer::LexerLanguage lang) {
+                                   ::Elica::Lexer::LexerLanguage lang) {
     for (const auto &dir : includeDirs(lang)) {
         const fs::path candidate = dir / name;
         std::error_code ec;

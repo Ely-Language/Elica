@@ -84,7 +84,7 @@ bool Project::loadConfig() {
 
         // Structured configuration groups:
         //   "language": { "c": "17", "cpp": "20" }
-        //   "compiler": { "path": "g++", "type": "g++" }
+        //   "compiler": { ... }  (legacy, ignored: resolved from runtime/SSDK)
         this->config.language = LanguageConfig{};
         this->config.compiler = CompilerConfig{};
         this->config.requirements.clear();

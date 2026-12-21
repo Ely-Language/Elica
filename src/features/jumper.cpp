@@ -201,7 +201,7 @@ void Jumper::scanIncludes(const string &masked, const fs::path &fromFile) {
                     const auto &cfg = project.getConfig();
                     if (!toolchain) {
                         toolchain = std::make_unique<Elica::Features::Toolchain>(
-                            cfg.compilerPath, cfg.compilerType);
+                            cfg.compilerPath, cfg.compilerType, cfg.target);
                     }
                     const auto lang =
                         (fromFile.extension() == ".c")

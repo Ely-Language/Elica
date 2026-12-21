@@ -16,3 +16,13 @@ furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
+
+========================================
+2. LLVM / Clang (LLVM Project 22.1.8)
+========================================
+- Usage: native C++ frontend and AST/analysis libraries
+- Linking: external system libraries (ucrt64 LLVM/Clang shared libraries);
+  the libraries and headers are not vendored in this repository.
+- License: Apache License v2.0 with LLVM Exceptions
+- Copyright: Copyright (c) 2003-2026 LLVM Project contributors
+- Full license text: external/llvm/LICENSE.TXT

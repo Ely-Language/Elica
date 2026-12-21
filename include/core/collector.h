@@ -41,10 +41,11 @@ struct LanguageConfig {
     std::string cpp = "20";
 };
 
-// Toolchain (manager.json "compiler"): used for stdlib include resolution.
+// Legacy manager.json "compiler" block. Accepted for compatibility but not
+// used: headers and libraries are resolved from runtime/SSDK.
 struct CompilerConfig {
-    std::string path = "g++";
-    std::string type = "g++"; // "g++" / "gcc" / "clang++"
+    std::string path;
+    std::string type;
 };
 
 // Build target from manager.json:

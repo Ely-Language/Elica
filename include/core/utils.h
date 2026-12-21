@@ -21,7 +21,8 @@ std::vector<Error> checkFileForIDE(const fs::path &root);
 //   <root>/runtime/elysquare/{lowcode/include,backend/include}
 //   <root>/runtime/elysquare (root-style includes like "backend/include/...")
 //   <root>/runtime/{include,lib}
-//   <root>/toolchain/libcxx/{include,lib}  (optional bundled stdlib)
+//   <root>/runtime/SSDK/targets/<target>/{include,include/c++/v1,lib}
+//   <root>/runtime/SSDK/resource/clang/22/{include,lib/{windows,linux}}
 //   <root>/modules/<module>                (compiler-global modules, e.g. libely)
 //   <root>/packages/                       (future package-manager store)
 fs::path getExecutablePath();
