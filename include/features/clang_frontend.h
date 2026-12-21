@@ -56,6 +56,14 @@ struct ClangCompileOptions {
     std::vector<std::filesystem::path> systemIncludeDirs; // -isystem (SDK C/C++ headers)
     bool noStdInc = false;    // -nostdinc
     bool noStdIncXX = false;  // -nostdinc++
+    std::string optimization = "-O0";
+    bool ndebug = false;
+    bool noDebugInfo = false; // -g0
+    bool noUnwindTables = false; // -fno-asynchronous-unwind-tables -fno-unwind-tables
+    bool noExceptions = false; // -fno-exceptions, defines ESL_NO_EXCEPTIONS
+    bool largeCodeModel = false; // -mcmodel=large (JIT far calls)
+    bool pic = false; // -fPIC
+    bool libraryEntry = false; // -Dmain=ely_lib_entry (library builds)
 };
 
 struct ClangCompileResult {

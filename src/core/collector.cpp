@@ -249,6 +249,8 @@ bool Project::loadConfig() {
                     if (!readTargetField(o, "compiler", t.compiler)) return false;
                     if (!readTargetField(o, "libPrefix", t.libPrefix)) return false;
                     if (!readTargetField(o, "libSuffix", t.libSuffix)) return false;
+                    if (!readTargetField(o, "libType", t.libType)) return false;
+                    if (!readTargetField(o, "libraryType", t.libType)) return false;
                     this->config.targets.emplace(t.name, std::move(t));
                 }
             } else if (tj.is_array()) {
@@ -267,6 +269,21 @@ bool Project::loadConfig() {
                              "\"targets\" must be an object or an array of names");
                 return false;
             }
+        }
+
+        if (j.contains("libType")) {
+            if (!j["libType"].is_string() || j["libType"].get<string>().empty()) {
+                projectError(*this, managerPath, "\"libType\" must be a non-empty string");
+                return false;
+            }
+            this->config.libType = j["libType"].get<string>();
+        }
+        if (j.contains("libraryType")) {
+            if (!j["libraryType"].is_string() || j["libraryType"].get<string>().empty()) {
+                projectError(*this, managerPath, "\"libraryType\" must be a non-empty string");
+                return false;
+            }
+            this->config.libType = j["libraryType"].get<string>();
         }
 
         return true;

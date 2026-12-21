@@ -226,7 +226,6 @@ const unordered_map<string, TokenType> &Lexer::getElyKeywords() {
         {"while", static_cast<TokenType>(ElyToken::KW_WHILE)},
         {"for", static_cast<TokenType>(ElyToken::KW_FOR)},
         {"return", static_cast<TokenType>(ElyToken::KW_RETURN)},
-        {"try", static_cast<TokenType>(ElyToken::KW_TRY)},
         {"raise", static_cast<TokenType>(ElyToken::KW_RAISE)},
         {"except", static_cast<TokenType>(ElyToken::KW_EXCEPT)},
         {"break", static_cast<TokenType>(ElyToken::KW_BREAK)},

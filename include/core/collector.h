@@ -63,6 +63,7 @@ struct TargetConfig {
     std::string compiler;
     std::string libPrefix;
     std::string libSuffix;
+    std::string libType; // "static" (default) | "dynamic"
 };
 
 // Configuration
@@ -87,6 +88,8 @@ struct ProjectConfig {
     // e.g. {"file": "", "json": "1.0.0"}. Values are version specs (empty = any).
     std::vector<std::pair<std::string, std::string>> requirements;
 
+    // Native library kind for `elica lib`: "static" (default) | "dynamic".
+    std::string libType = "static";
     // Build targets and optional default target ("native" / empty = host).
     std::string target;
     std::map<std::string, TargetConfig> targets;

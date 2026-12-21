@@ -508,6 +508,20 @@ ClangCompileResult compileCppDirect(
     args.push_back("-target");
     args.push_back(options.target.empty() ? "x86_64-w64-windows-gnu" : options.target);
     args.push_back("-c");
+    if (!options.optimization.empty()) args.push_back(options.optimization);
+    if (options.ndebug) args.push_back("-DNDEBUG");
+    if (options.noDebugInfo) args.push_back("-g0");
+    if (options.noUnwindTables) {
+        args.push_back("-fno-asynchronous-unwind-tables");
+        args.push_back("-fno-unwind-tables");
+    }
+    if (options.noExceptions) {
+        args.push_back("-fno-exceptions");
+        args.push_back("-DESL_NO_EXCEPTIONS=1");
+    }
+    if (options.largeCodeModel) args.push_back("-mcmodel=large");
+    if (options.pic) args.push_back("-fPIC");
+    if (options.libraryEntry) args.push_back("-Dmain=ely_lib_entry");
     if (options.noStdInc) args.push_back("-nostdinc");
     if (options.noStdIncXX) args.push_back("-nostdinc++");
     // Ely has no access control; preserve C++ access modifiers for interop
@@ -773,6 +787,14 @@ json compileOptionsToJson(const ClangCompileOptions &o) {
     j["systemIncludeDirs"] = std::move(sys);
     j["noStdInc"] = o.noStdInc;
     j["noStdIncXX"] = o.noStdIncXX;
+    j["optimization"] = o.optimization;
+    j["ndebug"] = o.ndebug;
+    j["noDebugInfo"] = o.noDebugInfo;
+    j["noUnwindTables"] = o.noUnwindTables;
+    j["noExceptions"] = o.noExceptions;
+    j["largeCodeModel"] = o.largeCodeModel;
+    j["pic"] = o.pic;
+    j["libraryEntry"] = o.libraryEntry;
     return j;
 }
 
@@ -789,6 +811,14 @@ ClangCompileOptions compileOptionsFromJson(const json &j) {
             o.systemIncludeDirs.push_back(p.get<std::string>());
     o.noStdInc = j.value("noStdInc", false);
     o.noStdIncXX = j.value("noStdIncXX", false);
+    o.optimization = j.value("optimization", std::string("-O0"));
+    o.ndebug = j.value("ndebug", false);
+    o.noDebugInfo = j.value("noDebugInfo", false);
+    o.noUnwindTables = j.value("noUnwindTables", false);
+    o.noExceptions = j.value("noExceptions", false);
+    o.largeCodeModel = j.value("largeCodeModel", false);
+    o.pic = j.value("pic", false);
+    o.libraryEntry = j.value("libraryEntry", false);
     return o;
 }
 
