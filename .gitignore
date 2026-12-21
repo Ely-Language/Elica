@@ -1,6 +1,7 @@
 .vscode
 bin/
 build/
+build-ucrt/
 tests/
 runtime/
 
