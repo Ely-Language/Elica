@@ -111,7 +111,7 @@ std::string minimalReturnFor(const ResolvedType &t) {
     if (t.name == "bool") return "false";
     if (t.name == "char") return "'\\0'";
     if (t.name == "str") return "\"\"";
-    if (t.name == "any") return "es::any{}";
+    if (t.name == "any") return "any{}";
     if (t.repr == RuntimeRepr::Array || t.repr == RuntimeRepr::Dict) return "{}";
     if (t.repr == RuntimeRepr::PtrHandle) return "nullptr";
     if (t.repr == RuntimeRepr::GcObject) return "nullptr";
@@ -544,12 +544,12 @@ private:
         if (base == "any") {
             out.repr = RuntimeRepr::Any;
             out.owning = true;
-            out.cppType = "es::any";
+            out.cppType = "any";
             return out;
         }
         if (base == "str") {
             out.repr = RuntimeRepr::Str;
-            out.cppType = "es::str";
+            out.cppType = "str";
             return out;
         }
         if (base == "ForeignObject") {
