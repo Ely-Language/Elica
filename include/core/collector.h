@@ -127,6 +127,9 @@ private:
     // precompiled libs (.dll, .lib, .a, .so etc)
     std::vector<fs::path> externalLibs;
 
+    // #gc generated runtime GC API wrappers (injected once per project)
+    bool gcApiInjected = false;
+
     // macrosystem
     
     // #

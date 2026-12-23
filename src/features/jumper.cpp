@@ -130,14 +130,14 @@ void Jumper::scanImports(const fs::path &file, const string &source) {
     if (isCppSource(file) || isCSource(file) || isHeader(file)) {
         cout << "scanning includes..." << endl;
         // C/C++: only #include (no cppCode/cCode inside these files).
-        scanIncludes(masked, file);
+        scanIncludes(masked, originals, file);
         return;
     }
 
     if (isElyFile(file)) {
         cout << "scanning usings..." << endl;
         // Ely: `using` in the masked body.
-        scanUsings(masked, file);
+        scanUsings(masked, originals, file);
 
         // #include only lives inside cppCode/cCode blocks.
         for (size_t idx = 0; idx < regions.size(); ++idx) {
@@ -152,12 +152,48 @@ void Jumper::scanImports(const fs::path &file, const string &source) {
             const string subMasked =
                 ProtectedRegions::mask(originals[idx], subRegions, subOriginals);
             cout << "scanning external includes from Ely..." << endl; 
-            scanIncludes(subMasked, file);
+            scanIncludes(subMasked, subOriginals, file);
         }
     }
 }
 
-void Jumper::scanIncludes(const string &masked, const fs::path &fromFile) {
+static string unmaskProtected(const string &masked, const vector<string> &originals) {
+    string out;
+    for (size_t i = 0; i < masked.size();) {
+        if (masked[i] == '\x01') {
+            size_t j = masked.find('\x01', i + 1);
+            if (j != string::npos) {
+                try {
+                    size_t idx = stoul(masked.substr(i + 1, j - i - 1));
+                    if (idx < originals.size()) {
+                        out += originals[idx];
+                        i = j + 1;
+                        continue;
+                    }
+                } catch (...) {}
+            }
+        }
+        out += masked[i++];
+    }
+    return out;
+}
+
+static bool markerValueAt(const string &masked, size_t pos, const vector<string> &originals,
+                          string &value, size_t &endPos) {
+    if (pos >= masked.size() || masked[pos] != '\x01') return false;
+    size_t j = masked.find('\x01', pos + 1);
+    if (j == string::npos) return false;
+    try {
+        size_t idx = stoul(masked.substr(pos + 1, j - pos - 1));
+        if (idx >= originals.size()) return false;
+        value = originals[idx];
+        endPos = j + 1;
+        return true;
+    } catch (...) { return false; }
+}
+
+void Jumper::scanIncludes(const string &masked, const vector<string> &originals,
+                          const fs::path &fromFile) {
     size_t pos = 0;
     while ((pos = masked.find("#include", pos)) != string::npos) {
         size_t p = pos + 8;
@@ -165,6 +201,19 @@ void Jumper::scanIncludes(const string &masked, const fs::path &fromFile) {
         if (p >= masked.size()) break;
 
         const char opener = masked[p];
+
+        // A quoted include was masked by ProtectedRegions. Restore it instead
+        // of trying to parse \x01N\x01 as a path.
+        if (opener == '\x01') {
+            string original;
+            size_t endPos = p;
+            if (markerValueAt(masked, p, originals, original, endPos) &&
+                original.size() >= 2 && original.front() == '"' && original.back() == '"') {
+                handleInclude(original.substr(1, original.size() - 2), fromFile);
+                pos = endPos;
+                continue;
+            }
+        }
 
         // #include "local.h"
         if (opener == '"') {
@@ -231,7 +280,8 @@ void Jumper::scanIncludes(const string &masked, const fs::path &fromFile) {
 #endif
 }
 
-void Jumper::scanUsings(const string &masked, const fs::path &fromFile) {
+void Jumper::scanUsings(const string &masked, const vector<string> &originals,
+                        const fs::path &fromFile) {
     size_t pos = 0;
     while ((pos = masked.find("using", pos)) != string::npos) {
         const bool leftOk  = (pos == 0) || !isIdentChar(masked[pos - 1]);
@@ -242,7 +292,8 @@ void Jumper::scanUsings(const string &masked, const fs::path &fromFile) {
         const size_t semi = masked.find(';', after);
         if (semi == string::npos) { pos += 5; continue; }
 
-        const string target = trimCopy(masked.substr(after, semi - after));
+        const string target = trimCopy(unmaskProtected(
+            masked.substr(after, semi - after), originals));
         if (!target.empty()) handleUsing(target, fromFile);
         pos = semi + 1;
     }

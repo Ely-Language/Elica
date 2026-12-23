@@ -11,6 +11,9 @@
 #include <fstream>
 #include <functional>
 #include <sstream>
+#include <set>
+#include <thread>
+#include <atomic>
 #ifdef _WIN32
 #include <process.h>
 #endif
@@ -263,8 +266,13 @@ std::string apiSignature(const Elica::Parsing::Decl &d) {
         for (size_t i = 0; i < d.params.size(); ++i) {
             if (i) s += ", ";
             const auto &p = d.params[i];
-            if (!p.first.empty()) s += apiType(p.first) + " ";
-            s += p.second;
+            if (d.variadic && i + 1 == d.params.size()) {
+                if (!p.second.empty()) s += p.second + " ..." + apiType(p.first);
+                else s += "..." + apiType(p.first);
+            } else {
+                if (!p.first.empty()) s += apiType(p.first) + " ";
+                s += p.second;
+            }
         }
         s += ")";
         return s;
@@ -324,7 +332,8 @@ void apiCollect(const std::vector<std::shared_ptr<Elica::Parsing::Decl>> &decls,
             {"name", d.name}, {"kind", kind}, {"container", container},
             {"file", file}, {"line", d.pos.line}, {"column", d.pos.column},
             {"signature", sig}, {"snippet", apiSnippet(d, sig)},
-            {"modifiers", d.modifiers}, {"templateParams", d.templateParams}
+            {"modifiers", d.modifiers}, {"templateParams", d.templateParams},
+            {"variadic", d.variadic}
         };
         declarations.push_back(std::move(item));
         snippets.push_back({
@@ -925,8 +934,32 @@ int dev(string &pathToFile, bool emitCpp = false, bool quiet = false) {
             fs::path outDir = project->getRootDir() / "_compilation";
             std::error_code ec;
             fs::create_directories(outDir, ec);
+            std::set<std::string> currentGenerated;
+            for (const auto &f : generated.files) currentGenerated.insert(f.name);
+            for (const auto &entry : fs::directory_iterator(outDir, ec)) {
+                if (!entry.is_regular_file()) continue;
+                const auto ext = entry.path().extension();
+                if ((ext == ".cpp" || ext == ".hpp") &&
+                    !currentGenerated.count(entry.path().filename().string())) {
+                    std::error_code rmEc;
+                    fs::remove(entry.path(), rmEc);
+                }
+            }
             for (const auto &f : generated.files) {
                 fs::path out = outDir / f.name;
+                std::string old;
+                {
+                    std::ifstream in(out, std::ios::binary);
+                    if (in) {
+                        std::ostringstream buf;
+                        buf << in.rdbuf();
+                        old = buf.str();
+                    }
+                }
+                if (!old.empty() && old == f.content) {
+                    cout << "[Elica][codegen] unchanged " << out.string() << "\n";
+                    continue;
+                }
                 std::ofstream outFile(out, std::ios::binary);
                 if (!outFile) {
                     hadErrors = true;
@@ -1498,19 +1531,99 @@ int compileProject(string &projectPath, const string &requestedTarget, bool rele
         return 1;
     }
 
-    bool ok = true;
-    std::vector<fs::path> generatedObjects;
-    for (const auto &src : sources) {
-        const fs::path obj = objDir / (src.stem().string() + ".o");
-        auto result = Elica::Features::compileCppFileWithClang(src, obj, opts);
-        for (const auto &d : result.diagnostics)
-            Elica::Core::printDiagnostic(d, cerr);
-        if (!result.ok) {
-            ok = false;
-        } else {
-            generatedObjects.push_back(obj);
+    auto compileBatch = [&](const std::vector<std::pair<fs::path, fs::path>> &jobs,
+                            const Elica::Features::ClangCompileOptions &options) -> bool {
+        if (jobs.empty()) return true;
+        size_t workers = 1;
+        unsigned hc = std::thread::hardware_concurrency();
+        if (hc > 0) workers = hc;
+        if (const char *env = std::getenv("ELICA_JOBS")) {
+            try {
+                const int n = std::stoi(env);
+                if (n > 0) workers = static_cast<size_t>(n);
+            } catch (...) {}
+        }
+        workers = std::max<size_t>(1, std::min<size_t>(workers, jobs.size()));
+        workers = std::min<size_t>(workers, 4);
+        std::vector<Elica::Features::ClangCompileResult> results(jobs.size());
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> pool;
+        pool.reserve(workers);
+        for (size_t t = 0; t < workers; ++t) {
+            pool.emplace_back([&]() {
+                for (;;) {
+                    const size_t i = next.fetch_add(1);
+                    if (i >= jobs.size()) break;
+                    results[i] = Elica::Features::compileCppFileWithClang(
+                        jobs[i].first, jobs[i].second, options);
+                }
+            });
+        }
+        for (auto &th : pool) th.join();
+        bool allOk = true;
+        for (const auto &r : results) {
+            for (const auto &d : r.diagnostics)
+                Elica::Core::printDiagnostic(d, cerr);
+            if (!r.ok) allOk = false;
+        }
+        return allOk;
+    };
+
+    // Latest generated/module header mtime: an object newer than its source
+    // and every header is reusable without invoking Clang again.
+    std::error_code htEc;
+    fs::file_time_type latestHeaderTime = fs::file_time_type::min();
+    std::function<void(const fs::path &)> scanHeaders = [&](const fs::path &root) {
+        for (const auto &entry : fs::recursive_directory_iterator(root, htEc)) {
+            if (htEc) break;
+            if (!entry.is_regular_file(htEc)) continue;
+            const auto ext = entry.path().extension();
+            if (ext != ".h" && ext != ".hpp") continue;
+            const auto t = fs::last_write_time(entry.path(), htEc);
+            if (!htEc && t > latestHeaderTime) latestHeaderTime = t;
+        }
+    };
+    if (fs::is_directory(genDir, ec)) {
+        for (const auto &entry : fs::recursive_directory_iterator(genDir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const auto ext = entry.path().extension();
+            if (ext != ".h" && ext != ".hpp") continue;
+            const auto t = fs::last_write_time(entry.path(), ec);
+            if (!ec && t > latestHeaderTime) latestHeaderTime = t;
         }
     }
+    if (fs::is_directory(modulesDir, ec)) scanHeaders(modulesDir);
+
+    // Runtime headers are also dependencies of generated sources (str/any/
+    // dict/gc layouts and inline helpers).  Runtime objects use a separate
+    // stamp so a project change does not invalidate the shared runtime cache.
+    std::error_code rhtEc;
+    fs::file_time_type runtimeHeaderTime = fs::file_time_type::min();
+    if (fs::is_directory(runtimeRoot, rhtEc)) {
+        for (const auto &entry : fs::recursive_directory_iterator(runtimeRoot, rhtEc)) {
+            if (rhtEc) break;
+            if (!entry.is_regular_file(rhtEc)) continue;
+            const auto ext = entry.path().extension();
+            if (ext != ".h" && ext != ".hpp") continue;
+            const auto t = fs::last_write_time(entry.path(), rhtEc);
+            if (!rhtEc && t > runtimeHeaderTime) runtimeHeaderTime = t;
+        }
+    }
+    if (runtimeHeaderTime > latestHeaderTime) latestHeaderTime = runtimeHeaderTime;
+
+    bool ok = true;
+    std::vector<fs::path> generatedObjects;
+    std::vector<std::pair<fs::path, fs::path>> generatedJobs;
+    for (const auto &src : sources) {
+        const fs::path obj = objDir / (src.stem().string() + ".o");
+        generatedObjects.push_back(obj);
+        std::error_code fec;
+        const bool fresh = fs::exists(obj, fec) && fs::is_regular_file(obj, fec) &&
+            fs::last_write_time(obj, fec) >= fs::last_write_time(src, fec) &&
+            fs::last_write_time(obj, fec) >= latestHeaderTime;
+        if (!fresh) generatedJobs.emplace_back(src, obj);
+    }
+    ok = compileBatch(generatedJobs, opts);
     if (!ok) {
         delete project;
         return 1;
@@ -1527,6 +1640,13 @@ int compileProject(string &projectPath, const string &requestedTarget, bool rele
     rtOpts.includeDirs.push_back(runtimeRoot / "backend" / "include");
     rtOpts.includeDirs.push_back(runtimeRoot);
     rtOpts.includeDirs.push_back(runtimeRoot / "external" / "boost_context" / "include");
+    // Runtime objects are shared between projects: compiling ElySquare is
+    // by far the most expensive part of a clean build.  Existing per-project
+    // caches are migrated lazily to the shared cache.
+    fs::path sharedRuntimeObjDir = Elica::Core::getCompilerRoot() / "cache" /
+        "runtime_obj" / target.name;
+    if (release) sharedRuntimeObjDir /= "release";
+    fs::create_directories(sharedRuntimeObjDir, ec);
     std::vector<fs::path> runtimeSources;
     for (const auto &entry : fs::recursive_directory_iterator(runtimeRoot, ec)) {
         if (!entry.is_regular_file(ec)) continue;
@@ -1536,7 +1656,14 @@ int compileProject(string &projectPath, const string &requestedTarget, bool rele
         runtimeSources.push_back(entry.path());
     }
     std::sort(runtimeSources.begin(), runtimeSources.end());
+    auto objFresh = [&](const fs::path &obj, const fs::path &src) {
+        std::error_code e;
+        return fs::exists(obj, e) && fs::is_regular_file(obj, e) &&
+            fs::last_write_time(obj, e) >= fs::last_write_time(src, e) &&
+            fs::last_write_time(obj, e) >= runtimeHeaderTime;
+    };
     std::vector<fs::path> runtimeObjects;
+    std::vector<std::pair<fs::path, fs::path>> runtimeJobs;
     for (const auto &src : runtimeSources) {
         const std::string rel = fs::relative(src, runtimeRoot, ec).generic_string();
         std::string safe;
@@ -1544,21 +1671,24 @@ int compileProject(string &projectPath, const string &requestedTarget, bool rele
             if (ch == '/' || ch == '\\' || ch == ':') safe.push_back('_');
             else safe.push_back(ch);
         }
-        const fs::path obj = runtimeObjDir / (safe + ".o");
-        if (fs::exists(obj, ec) && fs::is_regular_file(obj, ec) &&
-            fs::last_write_time(obj, ec) >= fs::last_write_time(src, ec)) {
-            runtimeObjects.push_back(obj);
-            continue;
+        const fs::path sharedObj = sharedRuntimeObjDir / (safe + ".o");
+        const fs::path legacyObj = runtimeObjDir / (safe + ".o");
+        const bool sharedFresh = objFresh(sharedObj, src);
+        const bool legacyFresh = objFresh(legacyObj, src);
+        if (legacyFresh && !sharedFresh) {
+            std::error_code copyEc;
+            fs::copy_file(legacyObj, sharedObj, fs::copy_options::overwrite_existing, copyEc);
         }
-        auto result = Elica::Features::compileCppFileWithClang(src, obj, rtOpts);
-        if (!result.ok) {
-            for (const auto &d : result.diagnostics)
-                Elica::Core::printDiagnostic(d, cerr);
-            ok = false;
-            break;
+        if (sharedFresh || objFresh(sharedObj, src)) {
+            runtimeObjects.push_back(sharedObj);
+        } else if (legacyFresh) {
+            runtimeObjects.push_back(legacyObj);
+        } else {
+            runtimeObjects.push_back(sharedObj);
+            runtimeJobs.emplace_back(src, sharedObj);
         }
-        runtimeObjects.push_back(obj);
     }
+    ok = compileBatch(runtimeJobs, rtOpts);
     if (!ok) {
         delete project;
         return 1;

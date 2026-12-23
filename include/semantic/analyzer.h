@@ -49,6 +49,7 @@ struct SymbolInfo {
     bool native = false;              // defined in C/C++ (same code space)
     std::vector<std::string> templateParams; // generic params (T, U, ...)
     size_t minParams = 0;             // params without defaults (arity floor)
+    bool variadic = false;            // last parameter is `args ...T` (arr<T> in body)
     std::vector<std::string> modifiers; // wait/unwait/temp/stack/heap/static/...
     bool isWait = false, isUnwait = false, isTemp = false;
     bool isStack = false, isHeap = false, isStaticStorage = false;

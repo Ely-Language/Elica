@@ -13,6 +13,8 @@ void addSharedExpressionRules(Grammar &g) {
 
     g.addRule("assign_expr", {"ternary"});
     g.addRule("assign_expr", {"ternary", "assign_op", "assign_expr"});
+    g.addRule("assign_expr", {"lambda_arrow"});
+    g.addRule("assign_expr", {"lambda_single"});
     for (const char *op : {"=",  "+=", "-=", "*=", "/=", "%=",
                            "&=", "|=", "^=", "<<=", ">>="}) {
         g.addRule("assign_op", {op});
@@ -226,6 +228,9 @@ void addSharedStatementRules(Grammar &g) {
     // ---------------- statements ------------------------------------------
     g.addRule("stmt", {"var_decl"});
     g.addRule("stmt", {"loc_var_decl"});
+    g.addRule("stmt", {"ely_class_decl"});
+    g.addRule("stmt", {"struct_decl"});
+    g.addRule("stmt", {"ely_enum_decl"});
     g.addRule("loc_var_decl", {"heap", "var_decl"});
     g.addRule("loc_var_decl", {"stack", "var_decl"});
     g.addRule("stmt", {"expr_stmt"});
@@ -313,6 +318,21 @@ g.addRule("block", {"{", "stmt_list", "expr", "}"});
 
     g.addRule("type_word", {".", "id_path"});
 
+    // JS-style arrow lambdas: `(x, int y) => x + y`, `x => x * 2`,
+    // `() => { return 1; }`.  Arrow expressions live at assignment level, so
+    // the body consumes the whole right-hand expression (`x => x * 2 + 1`).
+    g.addRule("lambda_arrow", {"(", "lambda_params", ")", "=", ">", "lambda_body"});
+    g.addRule("lambda_single", {"id", "=", ">", "lambda_body"});
+    g.addRule("lambda_params", {"lambda_param_list"});
+    g.addRule("lambda_params", {});
+    g.addRule("lambda_param_list", {"lambda_param_list", ",", "lambda_param"});
+    g.addRule("lambda_param_list", {"lambda_param"});
+    g.addRule("lambda_param", {"id"});
+    g.addRule("lambda_param", {"type", "id"});
+    g.addRule("lambda_param", {"id", ":", "type"});
+    g.addRule("lambda_body", {"block"});
+    g.addRule("lambda_body", {"assign_expr"});
+
     g.addRule("primary", {".", "id_path"});
 
     g.addRule("primary", {"dict_init"});
@@ -347,6 +367,7 @@ g.addRule("block", {"{", "stmt_list", "expr", "}"});
     g.addRule("ely_top", {"ely_var_decl"});
     g.addRule("ely_top", {"ely_class_decl"});
     g.addRule("ely_top", {"struct_decl"});
+    g.addRule("ely_top", {"ely_enum_decl"});
     g.addRule("ely_top", {"c_typedef_decl"});
     g.addRule("ely_top", {"ely_namespace_decl"});
     g.addRule("ely_top", {"cpp_code"});
@@ -378,6 +399,11 @@ g.addRule("block", {"{", "stmt_list", "expr", "}"});
     g.addRule("param_list", {});
     g.addRule("param", {"type", "id"});
     g.addRule("param", {"type", "id", "=", "expr"});
+    // Variadic parameter. Both spellings are accepted:
+    //   Go-style:      args ...Args
+    //   C++-style:     Args ...args
+    g.addRule("param", {"id", "...", "type"});
+    g.addRule("param", {"type", "...", "id"});
 
 
     
@@ -397,13 +423,23 @@ g.addRule("block", {"{", "stmt_list", "expr", "}"});
     g.addRule("ely_class_member", {"ely_func_decl"});
     g.addRule("ely_class_member", {"ely_var_decl"});
     g.addRule("ely_class_member", {"ely_fieldop_decl"});
+    g.addRule("ely_class_member", {"ely_class_decl"});
+    g.addRule("ely_class_member", {"struct_decl"});
+    g.addRule("ely_class_member", {"ely_enum_decl"});
+    g.addRule("ely_class_member", {";"});
     // F3OPL operator: return type comes BEFORE `fieldop`
     g.addRule("ely_fieldop_decl", {"ely_mods", "type", "fieldop", "op_sym", "(", "param_list", ")", "block"});
     g.addRule("ely_fieldop_decl", {"ely_mods", "type", "fieldop", "op_sym", "(", "param_list", ")", ";"});
 
-    g.addRule("struct_decl", {"ely_mods", "struct", "id", "{", "ely_var_decl_list", "}"});
-    g.addRule("ely_var_decl_list", {"ely_var_decl_list", "ely_var_decl"});
-    g.addRule("ely_var_decl_list", {});
+    // Structs use the same member grammar as classes (fields, methods,
+    // nested classes/structs/enums, fieldops).
+    g.addRule("struct_decl", {"ely_mods", "struct", "id", "ely_template_params", "ely_class_bases", "{", "ely_class_members", "}"});
+    g.addRule("ely_enum_decl", {"ely_mods", "enum", "id", "{", "ely_enum_items", "}"});
+    g.addRule("ely_enum_decl", {"ely_mods", "enum", "id", "{", "ely_enum_items", "}", ";"});
+    g.addRule("ely_enum_items", {"ely_enum_items", "ely_enum_item"});
+    g.addRule("ely_enum_items", {});
+    g.addRule("ely_enum_item", {"id", ";"});
+    g.addRule("ely_enum_item", {"id", "=", "expr", ";"});
 
     g.addRule("ely_namespace_decl", {"namespace", "id_path", "{", "ely_top_list", "}"});
 
@@ -412,6 +448,8 @@ g.addRule("block", {"{", "stmt_list", "expr", "}"});
     g.addRule("template_param_list", {"template_param_list", ",", "template_param"});
     g.addRule("template_param_list", {"template_param"});
     g.addRule("template_param", {"id"});
+    // Template type parameter pack: `<Args...>` -> template<typename... Args>.
+    g.addRule("template_param", {"id", "..."});
 
     return g;
 }

@@ -108,6 +108,7 @@ private:
     std::string header_;
     std::string source_;
     std::set<std::string> classNames_;
+    std::set<std::string> enumNames_;
     std::set<std::string> namespaces_;
     std::set<std::string> elyFunctions_;
     std::set<const Decl *> virtualMethods_;
@@ -115,6 +116,7 @@ private:
     const Decl *mainDecl_ = nullptr;
     const Decl *currentClass_ = nullptr;
     bool currentMethodStatic_ = false;
+    std::set<std::string> activePackParams_;
     std::vector<std::string> methodDefs_;
     std::vector<std::string> staticDefs_;
 
@@ -204,6 +206,20 @@ private:
         }
     }
 
+    void collectLocalTypesInStmt(const StmtPtr &s) {
+        if (!s) return;
+        if (s->kind == Stmt::DECL && s->decl) {
+            std::vector<DeclPtr> one{s->decl};
+            collectDecls(one, "");
+            return;
+        }
+        for (const auto &b : s->body) collectLocalTypesInStmt(b);
+        collectLocalTypesInStmt(s->thenBranch);
+        collectLocalTypesInStmt(s->elseBranch);
+        collectLocalTypesInStmt(s->init);
+        collectLocalTypesInStmt(s->incr);
+    }
+
     void collectDecls(const std::vector<DeclPtr> &list, const std::string &ns) {
         for (const auto &d : list) {
             if (!d) continue;
@@ -212,12 +228,28 @@ private:
                 classNames_.insert(ns.empty() ? d->name : ns + "::" + d->name);
                 classes_[d->name] = d.get();
                 classes_[ns.empty() ? d->name : ns + "::" + d->name] = d.get();
+                const std::string q = ns.empty() ? d->name : ns + "::" + d->name;
+                for (const auto &m : d->members) {
+                    if (!m) continue;
+                    if (m->kind == Decl::CLASS || m->kind == Decl::STRUCT ||
+                        m->kind == Decl::ENUM) {
+                        std::vector<DeclPtr> one{m};
+                        collectDecls(one, q);
+                    } else if ((m->kind == Decl::FUNCTION || m->kind == Decl::OPERATOR) &&
+                               m->body) {
+                        collectLocalTypesInStmt(m->body);
+                    }
+                }
+            } else if (d->kind == Decl::ENUM) {
+                enumNames_.insert(d->name);
+                if (!ns.empty()) enumNames_.insert(ns + "::" + d->name);
             } else if (d->kind == Decl::NAMESPACE) {
                 collectDecls(d->nested, ns.empty() ? d->name : ns + "::" + d->name);
             } else if (d->kind == Decl::FUNCTION || d->kind == Decl::OPERATOR) {
                 elyFunctions_.insert(d->name);
                 if (d->kind == Decl::FUNCTION && d->name == "main" && ns.empty())
                     mainDecl_ = d.get();
+                if (d->body) collectLocalTypesInStmt(d->body);
             } else if (d->kind == Decl::TEMPLATE || d->kind == Decl::EXTERN_BLOCK) {
                 collectDecls(d->nested, ns);
             }
@@ -293,6 +325,12 @@ private:
         return {};
     }
 
+    std::string exprCastTypeName(const Expr &e) const {
+        if (const auto *x = ir_.expression(&e))
+            return x->castTo.empty() ? x->type.name : x->castTo;
+        return {};
+    }
+
     std::string cppTypeOfExpr(const Expr &e) {
         std::string n = exprTypeName(e);
         return n.empty() ? "auto" : mapType(n);
@@ -304,9 +342,44 @@ private:
             t.rfind("const ", 0) != 0)
             t = "const " + t;
         if (std::find(d.modifiers.begin(), d.modifiers.end(), "heap") != d.modifiers.end()) {
+            if (isClassType(d.ret.toString()) && !isStackClassType(d.ret.toString()))
+                return "::es::Ptr<" + t + ">";
             if (!t.empty() && t.back() != '*') t += "*";
         }
         return t;
+    }
+
+    const Decl *classDeclForType(std::string raw) const {
+        raw = normalizeTypeName(raw);
+        if (raw.rfind("const ", 0) == 0) raw = trim(raw.substr(6));
+        while (!raw.empty() && (raw.back() == '*' || raw.back() == '&')) raw.pop_back();
+        const size_t lt = raw.find('<');
+        if (lt != std::string::npos) raw = raw.substr(0, lt);
+        auto it = classes_.find(raw);
+        if (it != classes_.end()) return it->second;
+        const size_t pos = raw.rfind("::");
+        if (pos != std::string::npos) {
+            it = classes_.find(raw.substr(pos + 2));
+            if (it != classes_.end()) return it->second;
+        }
+        return nullptr;
+    }
+
+    bool isStackClassType(std::string raw) const {
+        const Decl *cd = classDeclForType(raw);
+        return cd && std::find(cd->modifiers.begin(), cd->modifiers.end(), "stack") != cd->modifiers.end();
+    }
+
+    // A GC-managed binding/reference: explicit `heap` storage, or a binding
+    // initialized with `new` for a non-stack class.  Such bindings must hold
+    // es::Ptr<T> so the GC root set and the object's TypeInfo stay alive;
+    // copying `*es::make<T>()` into a plain T value loses the GC root.
+    bool isHeapPtrVar(const Stmt &s) const {
+        if (s.type.empty()) return false;
+        const std::string raw = s.type.toString();
+        if (!isClassType(raw) || isStackClassType(raw)) return false;
+        if (s.storage == "heap") return true;
+        return s.initExpr && s.initExpr->kind == Expr::NEW_EXPR;
     }
 
     std::string funcName(const std::string &name) const {
@@ -360,11 +433,43 @@ private:
         return "{}";
     }
 
+    std::string templateHeader(const Decl &d) const {
+        if (d.templateParams.empty()) return {};
+        std::string out = "template <";
+        for (size_t i = 0; i < d.templateParams.size(); ++i) {
+            if (i) out += ", ";
+            std::string p = d.templateParams[i];
+            if (p.size() > 3 && p.compare(p.size() - 3, 3, "...") == 0)
+                out += "typename... " + p.substr(0, p.size() - 3);
+            else
+                out += "typename " + p;
+        }
+        out += ">\n";
+        return out;
+    }
+
     std::string params(const Decl &d, bool withDefaults = true) {
         std::string out;
         for (size_t i = 0; i < d.params.size(); ++i) {
             if (i) out += ", ";
-            out += mapType(d.params[i].first.toString());
+            if (d.variadic && i + 1 == d.params.size()) {
+                // Go-style variadic parameter over a C++ template type pack:
+                // `void f(args ...Args)` -> `Args... args` (not arr<any>).
+                std::string elem = d.params[i].first.toString();
+                if (!elem.empty() && elem.compare(elem.size() > 3 ? elem.size() - 3 : 0,
+                                                  elem.size() >= 3 ? 3 : 0, "...") == 0)
+                    elem = elem.substr(0, elem.size() - 3);
+                out += elem + "...";
+                if (!d.params[i].second.empty()) out += " " + d.params[i].second;
+                else out += " __arg" + std::to_string(i);
+                continue;
+            }
+            std::string ptype = mapType(d.params[i].first.toString());
+            if (i < d.paramsHeap.size() && d.paramsHeap[i] &&
+                isClassType(d.params[i].first.toString()) &&
+                !isStackClassType(d.params[i].first.toString()))
+                ptype = "::es::Ptr<" + ptype + ">";
+            out += ptype;
             if (!d.params[i].second.empty()) out += " " + d.params[i].second;
             else out += " __arg" + std::to_string(i);
             if (withDefaults && i < d.defaultArgs.size() && d.defaultArgs[i]) {
@@ -442,6 +547,10 @@ private:
                 if (!m || m->kind != Decl::VARIABLE || m->name != field) continue;
                 if (std::find(m->modifiers.begin(), m->modifiers.end(), "static") != m->modifiers.end())
                     continue;
+                // `unwait` overrides an inherited wait field; it is not a
+                // new C++ member, so it cannot appear in the member-init list.
+                if (std::find(m->modifiers.begin(), m->modifiers.end(), "unwait") != m->modifiers.end())
+                    continue;
                 own = true;
                 break;
             }
@@ -494,8 +603,22 @@ private:
             case Expr::INT_LIT:
             case Expr::FLT_LIT:
             case Expr::BOOL_LIT:
-            case Expr::IDENT:
                 return e.text;
+            case Expr::IDENT: {
+                // Leading `.` is Ely's root-scope marker (`.str`,
+                // `.__elystd.io.print`); separators are C++ scope `::`.
+                if (!e.text.empty() && e.text[0] == '.') {
+                    std::string path = e.text.substr(1);
+                    std::string out = "::";
+                    for (char ch : path) {
+                        if (ch == '.') out += "::";
+                        else out += ch;
+                    }
+                    return out;
+                }
+                if (activePackParams_.count(e.text)) return e.text + "...";
+                return e.text;
+            }
             case Expr::CHAR_LIT:
                 return e.text == "\\0" ? "'\\0'" : "'" + e.text + "'";
             case Expr::STR_LIT:
@@ -516,7 +639,19 @@ private:
             }
             case Expr::BINARY: {
                 const std::string op = e.op.empty() ? e.text : e.op;
-                return "(" + emitExpr(*e.lhs) + " " + op + " " + emitExpr(*e.rhs) + ")";
+                std::string l = emitExpr(*e.lhs);
+                std::string r = emitExpr(*e.rhs);
+                // Heap bindings are stored as es::Ptr<T> but are used as T
+                // values in the language (members use `->`, operators unwrap).
+                auto unwrapPtr = [&](const Expr *x, std::string &out) {
+                    if (!x) return;
+                    const auto *xi = ir_.expression(x);
+                    if (xi && xi->type.repr == Elica::IR::RuntimeRepr::PtrHandle)
+                        out = "(*" + out + ")";
+                };
+                unwrapPtr(e.lhs.get(), l);
+                unwrapPtr(e.rhs.get(), r);
+                return "(" + l + " " + op + " " + r + ")";
             }
             case Expr::UNARY: {
                 const std::string op = e.op.empty() ? e.text : e.op;
@@ -526,7 +661,14 @@ private:
                 if (op == "delete")
                     return e.newBrackets ? "delete[] " + emitExpr(*e.lhs)
                                          : "delete " + emitExpr(*e.lhs);
-                return op + emitExpr(*e.lhs);
+                std::string operand = emitExpr(*e.lhs);
+                if (e.lhs) {
+                    const auto *xi = ir_.expression(e.lhs.get());
+                    if (xi && xi->type.repr == Elica::IR::RuntimeRepr::PtrHandle &&
+                        (op == "!" || op == "-" || op == "+" || op == "~"))
+                        operand = "(*" + operand + ")";
+                }
+                return op + operand;
             }
             case Expr::ASSIGN: {
                 const std::string op = e.op.empty() ? e.text : e.op;
@@ -555,7 +697,18 @@ private:
                     }
                 }
                 if (!templateStaticHandled) {
-                    if (e.callee && e.callee->kind == Expr::IDENT) {
+                    if (e.callee && e.callee->kind == Expr::MEMBER &&
+                        e.callee->base && !e.callee->members.empty()) {
+                        const auto *bi = ir_.expression(e.callee->base.get());
+                        if (bi && bi->type.repr == Elica::IR::RuntimeRepr::Dict) {
+                            callee = emitExpr(*e.callee->base);
+                            for (const auto &m : e.callee->members)
+                                callee += "." + m;
+                        }
+                    }
+                    if (!callee.empty()) {
+                        // Dict runtime methods (`d.length()`, `d.has(...)`).
+                    } else if (e.callee && e.callee->kind == Expr::IDENT) {
                         if (e.callee->text == "except") callee = "::except";
                         else callee = callName(e.callee->text);
                     } else {
@@ -569,9 +722,26 @@ private:
                 }
                 return callee + "(" + args + ")";
             }
-            case Expr::INDEX:
-                return emitExpr(*e.base) + "[" + emitExpr(*e.index) + "]";
+            case Expr::INDEX: {
+                std::string b = emitExpr(*e.base);
+                if (const auto *bi = ir_.expression(e.base.get())) {
+                    if (bi->type.repr == Elica::IR::RuntimeRepr::PtrHandle)
+                        b = "(*" + b + ")";
+                }
+                return b + "[" + emitExpr(*e.index) + "]";
+            }
             case Expr::MEMBER: {
+                if (e.base && !e.members.empty()) {
+                    const auto *bi = ir_.expression(e.base.get());
+                    if (bi && bi->type.repr == Elica::IR::RuntimeRepr::Dict) {
+                        const std::string b = emitExpr(*e.base);
+                        const std::string key = e.members.front();
+                        const std::string keyLit = "::str(\"" + escapeString(key) + "\")";
+                        if (e.isCached)
+                            return "__ELY_DICT_GET_FIELD(&(" + b + "), (" + keyLit + ").getAtom())";
+                        return b + "[" + keyLit + "]";
+                    }
+                }
                 std::string base;
                 const std::string op = e.op.empty() ? e.text : e.op;
                 std::string sep = e.isArrow ? "->" : (op == "::" ? "::" : ".");
@@ -584,13 +754,28 @@ private:
                 if (e.base && e.base->kind == Expr::THIS && !currentMethodStatic_) sep = "->";
                 else if (e.base && e.base->kind == Expr::IDENT &&
                          (e.base->text == "std" || e.base->text == "es" ||
-                          classNames_.count(e.base->text) || namespaces_.count(e.base->text)))
+                          e.base->text == "__elystd" ||
+                          (!e.base->text.empty() && e.base->text[0] == '.') ||
+                          classNames_.count(e.base->text) ||
+                          enumNames_.count(e.base->text) ||
+                          namespaces_.count(e.base->text)))
                     sep = "::";
                 else if (e.base) {
                     if (const auto *x = ir_.expression(e.base.get())) {
                         if (x->type.repr == Elica::IR::RuntimeRepr::PtrHandle) sep = "->";
                     }
                 }
+                if (!e.isArrow && base.rfind("::", 0) == 0) sep = "::";
+                auto isScopeExpr = [&](const Expr *x, auto &&self) -> bool {
+                    if (!x) return false;
+                    if (x->kind == Expr::IDENT)
+                        return classNames_.count(x->text) || enumNames_.count(x->text) ||
+                               namespaces_.count(x->text);
+                    if (x->kind == Expr::MEMBER && x->base) return self(x->base.get(), self);
+                    return false;
+                };
+                if (!e.isArrow && e.base && isScopeExpr(e.base.get(), isScopeExpr))
+                    sep = "::";
                 for (const auto &m : e.members) base += sep + m;
                 return base;
             }
@@ -619,14 +804,15 @@ private:
                     std::find(cd->modifiers.begin(), cd->modifiers.end(), "stack") != cd->modifiers.end();
                 if (stackClass) return target + "(" + args + ")";
                 if (isClassType(target) && !target.empty())
-                    return "::es::make<" + target + ">(" + args + ")";
+                    return "::es::make<" + target + ">(::es::TypeInfoOf<" + target +
+                           ">::get()" + (args.empty() ? "" : ", " + args) + ")";
                 return "new " + target + "(" + args + ")";
             }
             case Expr::SIZEOF:
                 if (!e.newType.empty()) return "sizeof(" + typeOf(e.newType) + ")";
                 return "sizeof(" + emitExpr(*e.lhs) + ")";
             case Expr::ARRAY_LIT: {
-                std::string t = mapType(exprTypeName(e));
+                std::string t = mapType(exprCastTypeName(e));
                 if (t == "auto" || t.empty()) t = "es::arr<int>";
                 std::string s = t + "{";
                 for (size_t i = 0; i < e.arrayItems.size(); ++i) {
@@ -636,15 +822,34 @@ private:
                 return s + "}";
             }
             case Expr::DICT_LIT: {
-                std::string t = mapType(exprTypeName(e));
+                std::string t = mapType(exprCastTypeName(e));
                 if (t == "auto" || t.empty()) t = "es::dict<int>";
-                std::string s = t + "{";
+                if (e.dictItems.empty()) return t + "{}";
+                std::string s = t + "::finished({";
                 for (size_t i = 0; i < e.dictItems.size(); ++i) {
                     if (i) s += ", ";
                     s += "{" + emitExpr(*e.dictItems[i].first) + ", " +
                          emitExpr(*e.dictItems[i].second) + "}";
                 }
-                return s + "}";
+                return s + "})";
+            }
+            case Expr::LAMBDA: {
+                std::string params;
+                for (size_t i = 0; i < e.lambdaParams.size(); ++i) {
+                    if (i) params += ", ";
+                    const auto &p = e.lambdaParams[i];
+                    params += p.first.empty() ? "auto" : typeOf(p.first);
+                    params += " " + p.second;
+                }
+                std::string out = "[&](" + params + ")";
+                if (e.lambdaExprBody && e.lambdaExpr) {
+                    out += " { return " + emitExpr(*e.lambdaExpr) + "; }";
+                } else if (e.lambdaBody) {
+                    out += " " + emitStmt(*e.lambdaBody, 0);
+                } else {
+                    out += " {}";
+                }
+                return out;
             }
             case Expr::NATIVE:
             case Expr::RAW:
@@ -670,11 +875,22 @@ private:
                 return out;
             }
             case Stmt::VAR_DECL: {
-                std::string type = s.type.empty() ? "auto" : typeOf(s.type);
+                const bool heapPtr = isHeapPtrVar(s);
+                const std::string elemType = s.type.empty() ? "auto" : typeOf(s.type);
+                std::string type = heapPtr ? ("::es::Ptr<" + elemType + ">") :
+                                   (s.type.empty() ? "auto" : elemType);
                 std::string init;
                 if (s.initExpr) {
                     init = emitExpr(*s.initExpr);
-                    if (type != "auto" && s.initExpr->kind == Expr::NEW_EXPR &&
+                    if (heapPtr) {
+                        if (s.initExpr->kind != Expr::NEW_EXPR) {
+                            const auto *ix = ir_.expression(s.initExpr.get());
+                            if (!ix || ix->type.repr != Elica::IR::RuntimeRepr::PtrHandle) {
+                                init = "::es::make<" + elemType + ">(::es::TypeInfoOf<" +
+                                       elemType + ">::get(), " + init + ")";
+                            }
+                        }
+                    } else if (type != "auto" && s.initExpr->kind == Expr::NEW_EXPR &&
                         isClassType(s.type.toString()) && init.rfind("::es::make<", 0) == 0)
                         init = "*" + init;
                 }
@@ -690,27 +906,43 @@ private:
                 if (s.elseBranch) out += pad + "else " + emitStmt(*s.elseBranch, indent) + "\n";
                 return out;
             }
-            case Stmt::WHILE:
-                return pad + "while (" + emitExpr(*s.cond) + ") " +
-                       (s.body.empty() ? "{}" : emitStmt(*s.body[0], indent)) + "\n";
-            case Stmt::DO:
-                return pad + "do " + (s.body.empty() ? "{}" : emitStmt(*s.body[0], indent)) +
-                       " while (" + emitExpr(*s.cond) + ");\n";
+            case Stmt::WHILE: {
+                std::string out = pad + "while (" + emitExpr(*s.cond) + ") {\n";
+                out += pad + "    ::es::getGC().safePoint();\n";
+                if (!s.body.empty()) out += emitStmt(*s.body[0], indent + 1);
+                out += pad + "}\n";
+                return out;
+            }
+            case Stmt::DO: {
+                std::string out = pad + "do {\n";
+                out += pad + "    ::es::getGC().safePoint();\n";
+                if (!s.body.empty()) out += emitStmt(*s.body[0], indent + 1);
+                out += pad + "} while (" + emitExpr(*s.cond) + ");\n";
+                return out;
+            }
             case Stmt::FOR: {
                 std::string init = s.init ? emitStmt(*s.init, 0) : ";\n";
                 init = trim(init);
                 if (!init.empty() && init.back() == ';') init.pop_back();
                 std::string incr = s.incr ? trim(emitStmt(*s.incr, 0)) : "";
                 if (!incr.empty() && incr.back() == ';') incr.pop_back();
-                return pad + "for (" + init + "; " +
-                       (s.cond ? emitExpr(*s.cond) : "") + "; " +
-                       incr + ") " +
-                       (s.body.empty() ? "{}" : emitStmt(*s.body[0], indent)) + "\n";
+                std::string out = pad + "for (" + init + "; " +
+                    (s.cond ? emitExpr(*s.cond) : "") + "; " +
+                    incr + ") {\n";
+                out += pad + "    ::es::getGC().safePoint();\n";
+                if (!s.body.empty()) out += emitStmt(*s.body[0], indent + 1);
+                out += pad + "}\n";
+                return out;
             }
-            case Stmt::FOR_IN:
-                return pad + "for (auto& " + (s.name.empty() ? std::string("__item") : s.name) +
-                       " : " + emitExpr(*s.expr) + ") " +
-                       (s.body.empty() ? "{}" : emitStmt(*s.body[0], indent)) + "\n";
+            case Stmt::FOR_IN: {
+                std::string out = pad + "for (auto& " +
+                    (s.name.empty() ? std::string("__item") : s.name) +
+                    " : " + emitExpr(*s.expr) + ") {\n";
+                out += pad + "    ::es::getGC().safePoint();\n";
+                if (!s.body.empty()) out += emitStmt(*s.body[0], indent + 1);
+                out += pad + "}\n";
+                return out;
+            }
             case Stmt::RETURN:
                 return pad + "return" + (s.expr ? " " + emitExpr(*s.expr) : "") + ";\n";
             case Stmt::BREAK:
@@ -731,6 +963,14 @@ private:
                 return pad + nativeText(s.nativeCode, s.nativeLang) + "\n";
             case Stmt::EMPTY:
                 return pad + ";\n";
+            case Stmt::DECL: {
+                if (!s.decl) return "";
+                if (s.decl->kind == Decl::CLASS || s.decl->kind == Decl::STRUCT)
+                    return pad + classDecl(*s.decl, "", true);
+                if (s.decl->kind == Decl::ENUM)
+                    return enumDecl(*s.decl, indent);
+                return "";
+            }
             case Stmt::RAW:
                 return pad + s.raw + "\n";
             default:
@@ -738,18 +978,25 @@ private:
         }
     }
 
-    std::string classDecl(const Decl &d, const std::string &ns = "") {
+    std::string enumDecl(const Decl &d, int indent = 0) {
+        const std::string pad(static_cast<size_t>(indent) * 4, ' ');
+        std::string out = pad + "enum class " + d.name + " {\n";
+        for (size_t i = 0; i < d.enumItems.size(); ++i) {
+            out += pad + "    " + d.enumItems[i];
+            if (i < d.enumValues.size() && d.enumValues[i]) {
+                out += " = " + emitExpr(*d.enumValues[i]);
+            }
+            if (i + 1 < d.enumItems.size()) out += ",";
+            out += "\n";
+        }
+        out += pad + "};\n";
+        return out;
+    }
+
+    std::string classDecl(const Decl &d, const std::string &ns = "", bool local = false) {
         const std::string qclass = ns.empty() ? d.name : (ns + "::" + d.name);
         const bool isTemplate = !d.templateParams.empty();
-        std::string out;
-        if (!d.templateParams.empty()) {
-            out += "template <";
-            for (size_t i = 0; i < d.templateParams.size(); ++i) {
-                if (i) out += ", ";
-                out += "typename " + d.templateParams[i];
-            }
-            out += ">\n";
-        }
+        std::string out = templateHeader(d);
         out += (d.kind == Decl::STRUCT ? "struct " : "class ") + d.name;
         if (!d.bases.empty() || !d.baseName.empty()) {
             out += " : ";
@@ -777,53 +1024,77 @@ private:
                 out += "    " + access + ":\n";
                 currentAccess = access;
             }
-            if (m->kind == Decl::VARIABLE) {
+            if (m->kind == Decl::CLASS || m->kind == Decl::STRUCT) {
+                out += classDecl(*m, qclass, local);
+            } else if (m->kind == Decl::ENUM) {
+                out += enumDecl(*m, 1);
+            } else if (m->kind == Decl::VARIABLE) {
                 if (std::find(m->modifiers.begin(), m->modifiers.end(), "temp") != m->modifiers.end())
+                    continue;
+                // An `unwait` field reuses the inherited base field; emitting
+                // a second member would create C++ name shadowing and duplicate
+                // TypeInfo field descriptors.
+                if (std::find(m->modifiers.begin(), m->modifiers.end(), "unwait") != m->modifiers.end())
                     continue;
                 std::string ft = fieldType(*m);
                 const bool isStatic = std::find(m->modifiers.begin(), m->modifiers.end(), "static") != m->modifiers.end();
+                const bool isConst = std::find(m->modifiers.begin(), m->modifiers.end(), "const") != m->modifiers.end() ||
+                                     m->ret.isConst || ft.rfind("const ", 0) == 0;
                 std::string line = "    ";
                 if (isStatic) {
                     if (isTemplate) line += "inline static ";
                     else line += "static ";
                 }
-                if (std::find(m->modifiers.begin(), m->modifiers.end(), "const") != m->modifiers.end())
+                if (isConst && ft.rfind("const ", 0) != 0)
                     line += "const ";
                 line += ft + " " + m->name;
-                if (!isStatic && m->initExpr && !hasCtor) line += " = " + emitExpr(*m->initExpr);
+                if (!isStatic && m->initExpr && (!hasCtor || isConst))
+                    line += " = " + emitExpr(*m->initExpr);
                 out += line + ";\n";
                 if (isStatic && !isTemplate) {
-                    std::string def = ft + " " + qclass + "::" + m->name;
+                    std::string def;
+                    if (isConst && ft.rfind("const ", 0) != 0) def += "const ";
+                    def += ft + " " + qclass + "::" + m->name;
                     if (m->initExpr) def += " = " + emitExpr(*m->initExpr);
                     staticDefs_.push_back(def + ";");
                 }
             } else if (m->kind == Decl::FUNCTION || m->kind == Decl::OPERATOR) {
                 std::string sig = methodHeaderSignature(*m);
                 if (sig.empty()) continue;
+                if (!m->templateParams.empty())
+                    out += "    " + templateHeader(*m);
                 std::string line = "    " + sig;
                 const bool isAbstract = std::find(m->modifiers.begin(), m->modifiers.end(), "abstract") != m->modifiers.end();
                 if (isAbstract) {
                     if (line.find("virtual ") == std::string::npos)
                         line = "    virtual " + sig;
                     out += line + " = 0;\n";
-                } else if (m->body && isTemplate) {
+                } else if (m->body && (isTemplate || !m->templateParams.empty() || local)) {
                     const Decl *savedClass = currentClass_;
                     const bool savedStatic = currentMethodStatic_;
+                    auto savedPacks = activePackParams_;
                     currentClass_ = &d;
                     currentMethodStatic_ = std::find(m->modifiers.begin(), m->modifiers.end(), "static") != m->modifiers.end();
+                    if (m->variadic && !m->params.empty() && !m->params.back().second.empty())
+                        activePackParams_.insert(m->params.back().second);
                     out += line + " " + emitStmt(*m->body, 1) + "\n";
+                    activePackParams_ = savedPacks;
                     currentClass_ = savedClass;
                     currentMethodStatic_ = savedStatic;
                 } else if (m->body) {
                     out += line + ";\n";
-                    const std::string defSig = methodDefinitionSignature(*m, qclass);
+                    const std::string defSig = templateHeader(*m) + methodDefinitionSignature(*m, qclass);
                     const Decl *savedClass = currentClass_;
                     const bool savedStatic = currentMethodStatic_;
+                    auto savedPacks = activePackParams_;
                     currentClass_ = &d;
                     currentMethodStatic_ = std::find(m->modifiers.begin(), m->modifiers.end(), "static") != m->modifiers.end();
+                    if (m->variadic && !m->params.empty() && !m->params.back().second.empty())
+                        activePackParams_.insert(m->params.back().second);
                     std::string init;
                     if (m->isCtor) init = ctorInitializerList(d, *m, *m->body);
                     std::string body = emitStmt(*m->body, 0);
+                    activePackParams_ = savedPacks;
                     currentClass_ = savedClass;
                     currentMethodStatic_ = savedStatic;
                     methodDefs_.push_back(defSig +
@@ -839,15 +1110,7 @@ private:
 
     std::string functionPrototype(const Decl &d) {
         if (d.name == "__ely_init") return {};
-        std::string out;
-        if (!d.templateParams.empty()) {
-            out += "template <";
-            for (size_t i = 0; i < d.templateParams.size(); ++i) {
-                if (i) out += ", ";
-                out += "typename " + d.templateParams[i];
-            }
-            out += ">\n";
-        }
+        std::string out = templateHeader(d);
         std::string sig = signature(d, false);
         if (sig.empty()) return {};
         return out + sig + ";\n";
@@ -855,16 +1118,11 @@ private:
 
     std::string functionDefinition(const Decl &d) {
         if (!d.body || d.name == "__ely_init") return {};
-        std::string out;
-        if (!d.templateParams.empty()) {
-            out += "template <";
-            for (size_t i = 0; i < d.templateParams.size(); ++i) {
-                if (i) out += ", ";
-                out += "typename " + d.templateParams[i];
-            }
-            out += ">\n";
-        }
+        std::string out = templateHeader(d);
         std::string sig = signature(d, false, false, false);
+        auto savedPacks = activePackParams_;
+        if (d.variadic && !d.params.empty() && !d.params.back().second.empty())
+            activePackParams_.insert(d.params.back().second);
         if (sig.empty()) return {};
         std::string body = emitStmt(*d.body, 0);
         if (d.name == "main" && typeOf(d.ret) != "void") {
@@ -872,6 +1130,7 @@ private:
             if (close != std::string::npos)
                 body.insert(close, "    return 0;\n");
         }
+        activePackParams_ = savedPacks;
         out += sig + " " + body + "\n";
         return out;
     }
@@ -928,6 +1187,8 @@ private:
                 out += namespaceClose(d->name);
             } else if (d->kind == Decl::CLASS || d->kind == Decl::STRUCT) {
                 out += classDecl(*d, ns);
+            } else if (d->kind == Decl::ENUM) {
+                out += enumDecl(*d, 0);
             }
         }
         return out;
@@ -1037,14 +1298,7 @@ private:
                     if (d->kind == Decl::NAMESPACE) fwd(d->nested, ns.empty() ? d->name : ns + "::" + d->name);
                     else if (d->kind == Decl::CLASS || d->kind == Decl::STRUCT) {
                         if (!ns.empty()) os << namespaceOpen(ns);
-                        if (!d->templateParams.empty()) {
-                            os << "template <";
-                            for (size_t i = 0; i < d->templateParams.size(); ++i) {
-                                if (i) os << ", ";
-                                os << "typename " << d->templateParams[i];
-                            }
-                            os << ">\n";
-                        }
+                        if (!d->templateParams.empty()) os << templateHeader(*d);
                         os << (d->kind == Decl::STRUCT ? "struct " : "class ")
                            << d->name << ";\n";
                         if (!ns.empty()) os << namespaceClose(ns);
@@ -1206,10 +1460,22 @@ CppEmitResult emitCpp(
             const std::string stem = std::filesystem::path(m).stem().string();
             auto it = headerByStem.find(m);
             if (it == headerByStem.end()) it = headerByStem.find(stem);
-            if (it != headerByStem.end() && it->second != pk.header &&
-                std::find(pkgOpts.usingIncludes.begin(), pkgOpts.usingIncludes.end(),
-                          it->second) == pkgOpts.usingIncludes.end())
-                pkgOpts.usingIncludes.push_back(it->second);
+            if (it != headerByStem.end()) {
+                if (it->second != pk.header &&
+                    std::find(pkgOpts.usingIncludes.begin(), pkgOpts.usingIncludes.end(),
+                              it->second) == pkgOpts.usingIncludes.end())
+                    pkgOpts.usingIncludes.push_back(it->second);
+            } else {
+                // Package names (`using libely;`) may not match the source
+                // file stem (`stdlib.elyc`). Include every generated module
+                // header so the using target's declarations are visible.
+                for (const auto &other : pkgs) {
+                    if (other.header == pk.header) continue;
+                    if (std::find(pkgOpts.usingIncludes.begin(), pkgOpts.usingIncludes.end(),
+                                  other.header) == pkgOpts.usingIncludes.end())
+                        pkgOpts.usingIncludes.push_back(other.header);
+                }
+            }
         }
 
         std::string extraHeader;

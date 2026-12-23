@@ -204,8 +204,9 @@ shared_ptr<CompilerMacro> MacroParser::parseCompilerMacro(
     if (!valStr.empty() && valStr.back() == ';') valStr.pop_back();
     while (!valStr.empty() && isspace(static_cast<unsigned char>(valStr.back()))) valStr.pop_back();
 
-    int value = parseMacroValue(name, trimCopy(valStr));
-    return make_shared<CompilerMacro>(move(name), value, pos.line, pos.column);
+    const std::string rawVal = trimCopy(valStr);
+    int value = parseMacroValue(name, rawVal);
+    return make_shared<CompilerMacro>(move(name), value, pos.line, pos.column, rawVal);
 }
 
 shared_ptr<TextMacro> MacroParser::parseTextMacro(

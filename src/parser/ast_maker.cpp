@@ -146,10 +146,12 @@ void collectTemplateParamNames(const ParseNode &n, const Ctx &ctx,
                                std::vector<std::string> &out) {
     if (n.symbol == "template_param") {
         const ParseNode *idNode = nullptr;
+        bool isPack = false;
         for (const auto &ch : n.children) {
-            if (ch->symbol == "id") { idNode = ch.get(); break; }
+            if (ch->symbol == "id") idNode = ch.get();
+            else if (ch->symbol == "...") isPack = true;
         }
-        if (idNode) out.push_back(leafText(*idNode, ctx));
+        if (idNode) out.push_back(leafText(*idNode, ctx) + (isPack ? "..." : ""));
         return;
     }
     for (const auto &ch : n.children) collectTemplateParamNames(*ch, ctx, out);
@@ -234,6 +236,8 @@ TypeRef toType(const ParseNode &n, const Ctx &ctx) {
 std::vector<ExprPtr> interpParts(const std::string &raw, Lex::LexerLanguage lang);
 ExprPtr toExpr(const ParseNode &n, const Ctx &ctx);
 ExprPtr toExprImpl(const ParseNode &n, const Ctx &ctx);
+std::vector<StmtPtr> toStmts(const ParseNode &n, const Ctx &ctx);
+StmtPtr wrapBlock(std::vector<StmtPtr> &&list);
 
 ExprPtr toDictInit(const ParseNode &n, const Ctx &ctx);
 ExprPtr toArrayInit(const ParseNode &n, const Ctx &ctx);
@@ -490,6 +494,57 @@ ExprPtr toExprImpl(const ParseNode &n, const Ctx &ctx) {
             return e;
         }
         return toExpr(*n.children[0], ctx);
+    }
+    if (s == "lambda_arrow" || s == "lambda_single") {
+        auto e = Expr::make(Expr::LAMBDA, "<lambda>", firstPos(n, ctx));
+        if (s == "lambda_single") {
+            const ParseNode *idNode = ctx.child(n, 0);
+            e->lambdaParams.emplace_back(TypeRef{}, idNode ? leafText(*idNode, ctx) : std::string{});
+            const ParseNode *body = ctx.child(n, 3);
+            if (body) {
+                const ParseNode *real = body->children.empty() ? body : body->children[0].get();
+                if (real && real->symbol == "block") {
+                    e->lambdaBody = wrapBlock(toStmts(*real, ctx));
+                } else if (real) {
+                    e->lambdaExpr = toExpr(*real, ctx);
+                    e->lambdaExprBody = true;
+                }
+            }
+            return e;
+        }
+        const ParseNode *params = ctx.child(n, 1);
+        if (params && !params->children.empty()) {
+            std::function<void(const ParseNode &)> walk = [&](const ParseNode &node) {
+                if (node.symbol == "lambda_param") {
+                    const ParseNode *a = ctx.child(node, 0);
+                    const ParseNode *b = ctx.child(node, 1);
+                    const ParseNode *c = ctx.child(node, 2);
+                    if (c && b && b->symbol == ":") {
+                        // `x: Type` (TS-like annotation)
+                        e->lambdaParams.emplace_back(toType(*c, ctx), a ? leafText(*a, ctx) : std::string{});
+                    } else if (a && a->symbol == "type" && b) {
+                        // `Type x` (Elya/Go-like)
+                        e->lambdaParams.emplace_back(toType(*a, ctx), leafText(*b, ctx));
+                    } else if (a) {
+                        e->lambdaParams.emplace_back(TypeRef{}, leafText(*a, ctx));
+                    }
+                    return;
+                }
+                for (const auto &ch : node.children) if (ch) walk(*ch);
+            };
+            walk(*params);
+        }
+        const ParseNode *body = ctx.child(n, 5);
+        if (body) {
+            const ParseNode *real = body->children.empty() ? body : body->children[0].get();
+            if (real && real->symbol == "block") {
+                e->lambdaBody = wrapBlock(toStmts(*real, ctx));
+            } else if (real) {
+                e->lambdaExpr = toExpr(*real, ctx);
+                e->lambdaExprBody = true;
+            }
+        }
+        return e;
     }
     if (s == "lambda_expr") {                 // [caps](params) -> ret { block }
         auto e = Expr::make(Expr::RAW, "<lambda>", ::Elica::Core::Position());
@@ -748,6 +803,7 @@ std::vector<StmtPtr> lowerTopInit(
 }
 
 std::vector<StmtPtr> toStmtsImpl(const ParseNode &n, const Ctx &ctx);
+std::vector<DeclPtr> toDecls(const ParseNode &n, const Ctx &ctx);
 
 std::vector<StmtPtr> toStmts(const ParseNode &n, const Ctx &ctx) {
     auto v = toStmtsImpl(n, ctx);
@@ -758,6 +814,17 @@ std::vector<StmtPtr> toStmts(const ParseNode &n, const Ctx &ctx) {
 std::vector<StmtPtr> toStmtsImpl(const ParseNode &n, const Ctx &ctx) {
     const std::string &s = n.symbol;
     if (s == "stmt") return toStmts(*ctx.expect(n, 0), ctx);
+
+    if (s == "ely_class_decl" || s == "struct_decl" || s == "ely_enum_decl") {
+        std::vector<StmtPtr> out;
+        for (auto &d : toDecls(n, ctx)) {
+            if (!d) continue;
+            auto st = makeStmt(Stmt::DECL, n);
+            st->decl = d;
+            out.push_back(st);
+        }
+        return out;
+    }
 
     if (s == "expr_stmt") {
         auto st = makeStmt(Stmt::EXPR_STMT, n);
@@ -1051,7 +1118,8 @@ std::vector<std::string> collectMods(const ParseNode &n, const Ctx &ctx) {
 }
 
 std::vector<std::pair<TypeRef, std::string>> toParams(const ParseNode &n, const Ctx &ctx,
-                                                      std::vector<ExprPtr> &defaults) {
+                                                      std::vector<ExprPtr> &defaults,
+                                                      bool *isVariadic = nullptr) {
     std::vector<std::pair<TypeRef, std::string>> out;
     auto walkList = [&](auto &&self, const ParseNode &node) -> void {
         if (node.children.empty()) return;
@@ -1064,6 +1132,57 @@ std::vector<std::pair<TypeRef, std::string>> toParams(const ParseNode &n, const 
     };
     // param_list -> ε | param | param_list ',' param ; c_param_list similar
     auto addParam = [&](const ParseNode &p) {
+        // Variadic parameter: `args ...T` (Go) or `T ...args` (C++).
+        if (p.children.size() >= 3) {
+            const ParseNode *ell = ctx.child(p, 1);
+            if (ell && ell->symbol == "...") {
+                const ParseNode *first = ctx.child(p, 0);
+                const ParseNode *second = ctx.child(p, 2);
+                auto isTypeNode = [](const ParseNode *n) {
+                    return n && (n->symbol == "type" || n->symbol == "type_word" ||
+                                 n->symbol == "type_tail" || n->symbol == "id_path");
+                };
+                auto nodeText = [&](const ParseNode *n) -> std::string {
+                    if (!n) return {};
+                    if (n->symbol == "id") return leafText(*n, ctx);
+                    if (isTypeNode(n)) return toType(*n, ctx).toString();
+                    return leafText(*n, ctx);
+                };
+                const std::string firstText = nodeText(first);
+                const std::string secondText = nodeText(second);
+                auto typeLike = [](const std::string &s) {
+                    if (s.empty()) return false;
+                    if (std::isupper(static_cast<unsigned char>(s.front()))) return true;
+                    static const std::set<std::string> types = {
+                        "any", "str", "int", "uint", "short", "ushort", "more", "umore",
+                        "flt", "double", "noised", "byte", "ubyte", "char", "bool", "void",
+                        "sentinel", "atom", "arr", "dict", "Ptr", "auto", "sizeT"
+                    };
+                    return types.count(s) != 0;
+                };
+                TypeRef t;
+                std::string name;
+                bool reverse = isTypeNode(first) && !isTypeNode(second);
+                // The parser may resolve `Args ...args` through the Go rule
+                // because `Args` is also a valid id_path. Disambiguate by
+                // type-like name: `Args` (type) + `args` (variable) is reverse.
+                if (!reverse && isTypeNode(second) && typeLike(firstText) && !typeLike(secondText))
+                    reverse = true;
+                if (reverse) {
+                    if (isTypeNode(first)) t = toType(*first, ctx);
+                    else { t.words.push_back(firstText); }
+                    name = secondText;
+                } else {
+                    name = firstText;
+                    if (isTypeNode(second)) t = toType(*second, ctx);
+                    else { t.words.push_back(secondText); }
+                }
+                out.emplace_back(t, name);
+                defaults.push_back(nullptr);
+                if (isVariadic) *isVariadic = true;
+                return;
+            }
+        }
         // param -> type id | type id '=' expr | type | type init_declarator
         TypeRef t = toType(*ctx.expect(p, 0), ctx);
         std::string name;
@@ -1243,8 +1362,34 @@ std::vector<DeclPtr> toDeclsImpl(const ParseNode &n, const Ctx &ctx) {
         const ParseNode *pl = ctx.child(n, paramsIdx);
         if (pl) {
             std::vector<ExprPtr> defaults;
-            d->params = toParams(*pl, ctx, defaults);
+            d->params = toParams(*pl, ctx, defaults, &d->variadic);
             d->defaultArgs = std::move(defaults);
+        }
+        if (d->variadic && !d->params.empty()) {
+            // Ely-idiomatic implicit pack: `Args ...args` (without an explicit
+            // `<Args...>` list) declares the `Args...` template pack itself.
+            // Concrete types stay concrete and are rejected by semantics
+            // (`args ...any` must be an error).
+            const std::string vt = d->params.back().first.toString();
+            static const std::set<std::string> concrete = {
+                "any", "str", "int", "uint", "short", "ushort", "more", "umore",
+                "flt", "double", "noised", "byte", "ubyte", "char", "bool", "void",
+                "sentinel", "atom", "arr", "dict", "Ptr", "auto", "sizeT"
+            };
+            if (!vt.empty() && vt.find('<') == std::string::npos && vt.find('.') == std::string::npos &&
+                vt.find(':') == std::string::npos && !concrete.count(vt)) {
+                bool found = false;
+                for (auto &tp : d->templateParams) {
+                    const std::string base = (tp.size() > 3 && tp.compare(tp.size() - 3, 3, "...") == 0)
+                        ? tp.substr(0, tp.size() - 3) : tp;
+                    if (base == vt) {
+                        found = true;
+                        if (tp.size() <= 3 || tp.compare(tp.size() - 3, 3, "...") != 0) tp += "...";
+                        break;
+                    }
+                }
+                if (!found) d->templateParams.push_back(vt + "...");
+            }
         }
         const ParseNode *bodyNode = nullptr;
         for (const auto &ch : n.children) {
@@ -1390,14 +1535,76 @@ std::vector<DeclPtr> toDeclsImpl(const ParseNode &n, const Ctx &ctx) {
         out.push_back(d);
         return out;
     }
-    if (s == "struct_decl") {                       // Ely struct { var_decls }
+    if (s == "struct_decl") {                       // Ely struct (class-like members)
         auto d = std::make_shared<Decl>();
         d->kind = Decl::STRUCT;
         d->isStruct = true;
         d->modifiers = collectMods(*ctx.expect(n, 0), ctx);
         d->name = leafText(*ctx.expect(n, 2), ctx);
-        const ParseNode *members = ctx.child(n, 4);
+        const ParseNode *tpl = ctx.child(n, 3);
+        if (tpl && !tpl->children.empty()) {
+            collectTemplateParamNames(*tpl, ctx, d->templateParams);
+        }
+        const ParseNode *bases = ctx.child(n, 4);
+        if (bases && !bases->children.empty() && bases->children.size() > 1 && bases->children[1]) {
+            const ParseNode *bl = bases->children[1].get();
+            auto collectBases = [&](auto &&self, const ParseNode &node) -> void {
+                if (node.symbol == "ely_base_list") {
+                    if (node.children.size() == 3) {
+                        self(self, *node.children[0]);
+                        self(self, *node.children[2]);
+                        return;
+                    }
+                    if (!node.children.empty()) self(self, *node.children[0]);
+                    return;
+                }
+                if (node.symbol == "ely_base") {
+                    const ParseNode *name = node.children.back().get();
+                    std::string b = (name->symbol == "id_path") ? idPathText(*name, ctx)
+                                                                 : leafText(*name, ctx);
+                    std::string access = "public";
+                    if (!node.children.empty()) {
+                        const std::string a = node.children.front()->symbol;
+                        if (a == "public" || a == "protected" || a == "private") access = a;
+                    }
+                    if (!b.empty()) {
+                        d->bases.push_back(b);
+                        d->baseAccesses.push_back(access);
+                    }
+                }
+            };
+            collectBases(collectBases, *bl);
+            if (!d->bases.empty()) d->baseName = d->bases.front();
+        }
+        const ParseNode *members = ctx.child(n, 6);
         if (members) d->members = toDecls(*members, ctx);
+        out.push_back(d);
+        return out;
+    }
+    if (s == "ely_enum_decl") {
+        auto d = std::make_shared<Decl>();
+        d->kind = Decl::ENUM;
+        d->modifiers = collectMods(*ctx.expect(n, 0), ctx);
+        d->name = leafText(*ctx.expect(n, 2), ctx);
+        const ParseNode *items = ctx.child(n, 4);
+        if (items) {
+            std::function<void(const ParseNode &)> walk = [&](const ParseNode &node) {
+                if (node.symbol == "ely_enum_item") {
+                    const ParseNode *idNode = ctx.child(node, 0);
+                    if (!idNode) return;
+                    d->enumItems.push_back(leafText(*idNode, ctx));
+                    if (node.children.size() >= 4 && node.children[1] &&
+                        node.children[1]->symbol == "=" && node.children[2]) {
+                        d->enumValues.push_back(toExpr(*node.children[2], ctx));
+                    } else {
+                        d->enumValues.push_back(nullptr);
+                    }
+                    return;
+                }
+                for (const auto &ch : node.children) if (ch) walk(*ch);
+            };
+            walk(*items);
+        }
         out.push_back(d);
         return out;
     }
@@ -2052,7 +2259,7 @@ std::shared_ptr<Program> buildProgram(
         return false;
     };
     struct WaitField { TypeRef type; std::string name; ExprPtr def; std::string owner;
-                       bool wait = false, unwait = false, temp = false; };
+                       bool wait = false, unwait = false, temp = false, heap = false; };
     std::function<void(const Decl &, std::set<std::string> &, std::vector<WaitField> &)>
     collectFields = [&](const Decl &cls, std::set<std::string> &seen, std::vector<WaitField> &out) {
         if (seen.count(cls.name)) return;
@@ -2064,6 +2271,10 @@ std::shared_ptr<Program> buildProgram(
         for (const auto &m : cls.members) {
             if (!m || m->kind != Decl::VARIABLE) continue;
             if (hasMod(*m, "static")) continue;   // static init is not ctor work
+            // const fields keep their in-class initializer; assigning them
+            // from a synthesized constructor is both invalid C++ and
+            // unnecessary.
+            if (hasMod(*m, "const") || m->ret.isConst) continue;
             bool isWait = hasMod(*m, "wait");
             bool isUnwait = hasMod(*m, "unwait");
             bool hasInit = static_cast<bool>(m->initExpr);
@@ -2077,6 +2288,7 @@ std::shared_ptr<Program> buildProgram(
             wf.wait = isWait;
             wf.unwait = isUnwait && !isWait;
             wf.temp = hasMod(*m, "temp");
+            wf.heap = hasMod(*m, "heap");
             if (wf.unwait) {
                 // `unwait` redeclares a wait field from an ancestor and removes
                 // its constructor request; replace the inherited wait entry.
@@ -2090,7 +2302,23 @@ std::shared_ptr<Program> buildProgram(
             out.push_back(std::move(wf));
         }
     };
-    std::function<void(const std::vector<DeclPtr> &)> synth =
+    std::function<void(const std::vector<DeclPtr> &)> synth;
+    std::function<void(const StmtPtr &)> synthLocalStmts;
+    synthLocalStmts = [&](const StmtPtr &s) {
+        if (!s) return;
+        if (s->kind == Stmt::DECL && s->decl &&
+            (s->decl->kind == Decl::CLASS || s->decl->kind == Decl::STRUCT)) {
+            std::vector<DeclPtr> one{s->decl};
+            synth(one);
+            return;
+        }
+        for (const auto &b : s->body) synthLocalStmts(b);
+        synthLocalStmts(s->thenBranch);
+        synthLocalStmts(s->elseBranch);
+        synthLocalStmts(s->init);
+        synthLocalStmts(s->incr);
+    };
+    synth =
         [&](const std::vector<DeclPtr> &list) {
         for (const auto &d : list) {
             if (!d) continue;
@@ -2120,6 +2348,7 @@ std::shared_ptr<Program> buildProgram(
                     body->origin = d->origin;
                     for (const auto &f : ordered) {
                         ctor->params.emplace_back(f.type, f.name);
+                        ctor->paramsHeap.push_back(f.heap);
                         ctor->defaultArgs.push_back(f.def);
                         // temp = constructor-only stack value: parameter only, not a member.
                         // Inherited fields are initialized by the base constructor.
@@ -2188,6 +2417,7 @@ std::shared_ptr<Program> buildProgram(
             }
             synth(d->members);
             synth(d->nested);
+            if (d->kind == Decl::FUNCTION && d->body) synthLocalStmts(d->body);
         }
     };
     synth(prog->decls);
@@ -2300,6 +2530,7 @@ std::string exprStr(const Expr &e) {
         case Expr::SIZEOF:
             if (!e.newType.empty()) return "sizeof(" + typeToString(e.newType) + ")";
             return "sizeof(" + exprStr(*e.lhs) + ")";
+        case Expr::LAMBDA: return "<lambda>";
         case Expr::NATIVE: return "<native>";
     }
     return "?";

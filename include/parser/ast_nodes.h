@@ -69,7 +69,8 @@ struct Expr {
         INTERP,                                 // f"...{expr}..." string interpolation
         DICT_LIT,                                   // {key: value, ...} — JSON-style
         ARRAY_LIT,
-        INTERP_STR
+        INTERP_STR,
+        LAMBDA                                  // JS-style arrow function
     } kind;
 
     // literals / identifiers
@@ -88,6 +89,12 @@ struct Expr {
     // collections
     std::vector<std::pair<ExprPtr, ExprPtr>> dictItems;
     std::vector<ExprPtr> arrayItems;
+
+    // lambda: params are (type, name); empty type means inferred (`auto`)
+    std::vector<std::pair<TypeRef, std::string>> lambdaParams;
+    std::shared_ptr<Stmt> lambdaBody;
+    std::shared_ptr<Expr> lambdaExpr;
+    bool lambdaExprBody = false;
 
     bool isPrefix = true;                      // ++/-- prefix or postfix
     bool isArrow  = false;                     // a->b vs a.b
@@ -122,8 +129,9 @@ struct Stmt {
     enum Kind {
         BLOCK, EXPR_STMT, VAR_DECL, IF, WHILE, FOR, FOR_IN,
         RETURN, BREAK, CONTINUE, EMPTY, NATIVE_CODE,
-        DO, SWITCH, GOTO, LABEL, RAW, RAISE
+        DO, SWITCH, GOTO, LABEL, RAW, RAISE, DECL
     } kind;
+    std::shared_ptr<Decl> decl;   // local class/struct/enum declaration
     ::Elica::Core::Position pos;
     ::Elica::Parsing::Origin origin;
 
@@ -176,6 +184,10 @@ struct Decl {
     // function
     TypeRef ret;
     std::vector<std::pair<TypeRef, std::string>> params;   // type + name
+    // Per-parameter GC-reference carrier (synthesized constructors for
+    // `wait heap T field` take es::Ptr<T> while Ely type stays T).
+    std::vector<bool> paramsHeap;
+    bool variadic = false;                                 // last param is `name ...T` / `T ...name`
     std::vector<std::shared_ptr<Expr>> defaultArgs;
     std::vector<std::string> modifiers;                    // public/static/const/...
     std::shared_ptr<Stmt> body;                            // nullptr => declaration only
@@ -200,6 +212,10 @@ struct Decl {
 
     // typedef / alias
     TypeRef aliasType;
+
+    // enum items (values empty/null when implicit)
+    std::vector<std::string> enumItems;
+    std::vector<std::shared_ptr<Expr>> enumValues;
 
     // extern block / namespace
     std::vector<std::shared_ptr<Decl>> nested;

@@ -31,11 +31,14 @@ public:
 class CompilerMacro : public Macro {
 private:
     int value;
+    std::string rawValue;
 public:
-    CompilerMacro(std::string macroName, int macroValue, size_t line, size_t column)
+    CompilerMacro(std::string macroName, int macroValue, size_t line, size_t column,
+                  std::string raw = {})
         : Macro(std::move(macroName), ::Elica::Core::Position(line, column)),
-          value(macroValue) {}
+          value(macroValue), rawValue(std::move(raw)) {}
     int getValue() const { return this->value; }
+    const std::string &getRawValue() const { return this->rawValue; }
 };
 
 // @ ---------------------------------------------------------------

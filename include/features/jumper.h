@@ -31,8 +31,10 @@ private:
     void collectRuntimeCodebase();
 
     void scanImports(const fs::path &file, const std::string &source);
-    void scanIncludes(const std::string &masked, const fs::path &fromFile);
-    void scanUsings(const std::string &masked, const fs::path &fromFile);
+    void scanIncludes(const std::string &masked, const std::vector<std::string> &originals,
+                      const fs::path &fromFile);
+    void scanUsings(const std::string &masked, const std::vector<std::string> &originals,
+                    const fs::path &fromFile);
 
     bool handleInclude(const std::string &target, const fs::path &fromFile);
     bool handleUsing(const std::string &target, const fs::path &fromFile);

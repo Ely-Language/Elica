@@ -276,15 +276,24 @@ private:
                     if (!m || m->kind != Decl::VARIABLE) continue;
                     bool skip = false;
                     for (const auto &mod : m->modifiers)
-                        if (mod == "static" || mod == "temp") skip = true;
+                        if (mod == "static" || mod == "temp" || mod == "unwait") skip = true;
                     if (skip) continue;
                     r.fields.push_back({m->name, typeRefText(m->ret)});
                 }
+                const std::string childNs = ns.empty() ? d->name : ns + "::" + d->name;
                 if (r.isTemplate) {
                     templates_[r.qualifiedName] = std::move(r);
                 } else {
                     records_[r.qualifiedName] = std::move(r);
                 }
+                // Nested classes/structs are emitted as qualified C++ types
+                // (Outer::Inner) with their own TypeInfo/TypeInfoOf.
+                std::vector<DeclPtr> nested;
+                for (const auto &m : d->members) {
+                    if (m && (m->kind == Decl::CLASS || m->kind == Decl::STRUCT))
+                        nested.push_back(m);
+                }
+                if (!nested.empty()) collectDecls(nested, childNs);
                 continue;
             }
             if (d->kind == Decl::TYPEDEF) {

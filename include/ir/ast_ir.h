@@ -64,6 +64,8 @@ struct ExprIR {
     std::vector<ResolvedType> callArgs;
     std::vector<ResolvedType> callParams;
     ResolvedType callReturn;
+    bool callVariadic = false;
+    int callVariadicFixed = 0;
 };
 
 struct StmtIR {

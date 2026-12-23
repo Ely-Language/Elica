@@ -173,6 +173,21 @@ private:
         collectDecls(p->decls, "", native);
     }
 
+    void collectLocalTypesInStmt(const StmtPtr &s, bool native) {
+        if (!s) return;
+        if (s->kind == Stmt::DECL && s->decl &&
+            (s->decl->kind == Decl::CLASS || s->decl->kind == Decl::STRUCT)) {
+            std::vector<DeclPtr> one{s->decl};
+            collectDecls(one, "", native);
+            return;
+        }
+        for (const auto &b : s->body) collectLocalTypesInStmt(b, native);
+        collectLocalTypesInStmt(s->thenBranch, native);
+        collectLocalTypesInStmt(s->elseBranch, native);
+        collectLocalTypesInStmt(s->init, native);
+        collectLocalTypesInStmt(s->incr, native);
+    }
+
     void collectDecls(const std::vector<DeclPtr> &list, const std::string &qual, bool native) {
         for (const auto &d : list) {
             if (!d) continue;
@@ -198,19 +213,28 @@ private:
                 ci.native = native;
                 ci.templateParams = d->templateParams;
                 ci.bases = d->bases;
+                std::vector<DeclPtr> nestedClasses;
                 for (const auto &m : d->members) {
                     if (!m) continue;
                     declQName_[m.get()] = ci.qname + "::" + m->name;
                     declNative_[m.get()] = native;
                     allDecls_.push_back(m.get());
                     if (m->kind == Decl::VARIABLE) ci.fields[m->name] = m.get();
-                    else if (m->kind == Decl::FUNCTION || m->kind == Decl::OPERATOR)
+                    else if (m->kind == Decl::FUNCTION || m->kind == Decl::OPERATOR) {
                         ci.methods[m->name].push_back(m.get());
+                        if (m->body) collectLocalTypesInStmt(m->body, native);
+                    } else if (m->kind == Decl::CLASS || m->kind == Decl::STRUCT) {
+                        nestedClasses.push_back(m);
+                    }
                 }
-                classes_[ci.qname] = std::move(ci);
+                const std::string qname = ci.qname;
+                classes_[qname] = std::move(ci);
+                if (!nestedClasses.empty())
+                    collectDecls(nestedClasses, qname, native);
             } else if (d->kind == Decl::FUNCTION || d->kind == Decl::OPERATOR) {
                 funcsByName_[d->name].push_back(d.get());
                 if (!q.empty()) funcsByName_[q].push_back(d.get());
+                if (d->body) collectLocalTypesInStmt(d->body, native);
             } else if (d->kind == Decl::VARIABLE && qual.empty()) {
                 globals_[d->name] = fromTypeRef(d->ret);
             }
@@ -219,6 +243,15 @@ private:
 
     const ClassInfo *findClass(const std::string &raw) const {
         std::string name = trim(raw);
+        std::string norm;
+        for (size_t i = 0; i < name.size(); ++i) {
+            if (name[i] == '.') {
+                if (norm.empty() || norm.back() != ':') norm += "::";
+            } else {
+                norm += name[i];
+            }
+        }
+        name = norm;
         if (name.rfind("::", 0) == 0) name = name.substr(2);
         auto it = classes_.find(name);
         if (it != classes_.end()) return &it->second;
@@ -227,8 +260,17 @@ private:
             it = classes_.find(name.substr(pos + 2));
             if (it != classes_.end()) return &it->second;
         }
-        it = classes_.find(name);
-        return it == classes_.end() ? nullptr : &it->second;
+        // Unqualified reference to a nested/local class.
+        if (name.find("::") == std::string::npos) {
+            for (const auto &kv : classes_) {
+                const std::string &k = kv.first;
+                if (k.size() > name.size() + 2 &&
+                    k.compare(k.size() - name.size() - 2, name.size() + 2,
+                              "::" + name) == 0)
+                    return &kv.second;
+            }
+        }
+        return nullptr;
     }
 
     const Decl *findField(const ClassInfo &ci, const std::string &name) const {
@@ -414,6 +456,31 @@ private:
         return r;
     }
 
+    bool isStackClass(const std::string &raw) const {
+        std::string base = raw;
+        if (base.rfind("const ", 0) == 0) base = trim(base.substr(6));
+        while (!base.empty() && (base.back() == '*' || base.back() == '&')) base.pop_back();
+        const size_t lt = base.find('<');
+        if (lt != std::string::npos) base = base.substr(0, lt);
+        const ClassInfo *ci = findClass(base);
+        if (!ci || !ci->decl) return false;
+        return std::find(ci->decl->modifiers.begin(), ci->decl->modifiers.end(), "stack") !=
+               ci->decl->modifiers.end();
+    }
+
+    // Heap bindings are owning GC handles: keep the class name for member
+    // lookup (`findClass(t.name)`) and make the representation PtrHandle so
+    // codegen emits `->` and root/safepoint analysis sees the GC root.
+    ResolvedType asHeapPtr(ResolvedType t) const {
+        if (t.repr != RuntimeRepr::GcObject) return t;
+        ResolvedType p = t;
+        p.repr = RuntimeRepr::PtrHandle;
+        p.owning = true;
+        p.elementName = t.name;
+        p.cppType = "es::Ptr<" + t.cppType + ">";
+        return p;
+    }
+
     ResolvedType classify(std::string raw, StorageClass st = StorageClass::Value) const {
         raw = compactType(std::move(raw));
         ResolvedType out;
@@ -576,6 +643,9 @@ private:
         f.name = m.name;
         f.cppName = m.name;
         f.type = fromTypeRef(m.ret);
+        if (std::find(m.modifiers.begin(), m.modifiers.end(), "heap") != m.modifiers.end() &&
+            f.type.repr == RuntimeRepr::GcObject && !isStackClass(f.type.name))
+            f.type = asHeapPtr(f.type);
         f.isStatic = std::find(m.modifiers.begin(), m.modifiers.end(), "static") != m.modifiers.end();
         f.isTemp = std::find(m.modifiers.begin(), m.modifiers.end(), "temp") != m.modifiers.end();
         f.hasInitializer = static_cast<bool>(m.initExpr);
@@ -650,14 +720,17 @@ private:
         int bestScore = -1;
         for (const Decl *d : it->second) {
             if (!d) continue;
+            const size_t fixed = d->variadic && !d->params.empty() ? d->params.size() - 1 : d->params.size();
             size_t required = 0;
-            for (size_t i = 0; i < d->params.size(); ++i) {
+            for (size_t i = 0; i < fixed; ++i) {
                 if (i >= d->defaultArgs.size() || !d->defaultArgs[i]) ++required;
             }
-            if (args.size() < required || args.size() > d->params.size()) continue;
+            if (args.size() < required || (!d->variadic && args.size() > d->params.size())) continue;
             int score = 0;
-            for (size_t i = 0; i < args.size() && i < d->params.size(); ++i) {
-                ResolvedType pt = fromTypeRef(d->params[i].first);
+            for (size_t i = 0; i < args.size(); ++i) {
+                const size_t pi = (d->variadic && i >= fixed) ? d->params.size() - 1 : i;
+                if (pi >= d->params.size()) break;
+                ResolvedType pt = fromTypeRef(d->params[pi].first);
                 if (pt.name == args[i].name) score += 8;
                 else if (pt.repr == RuntimeRepr::Any) score += 3;
                 else if (pt.repr == RuntimeRepr::Primitive && args[i].repr == RuntimeRepr::Primitive) score += 2;
@@ -683,13 +756,16 @@ private:
         const Decl *best = nullptr;
         int bestScore = -1;
         for (const Decl *d : it->second) {
+            const size_t fixed = d->variadic && !d->params.empty() ? d->params.size() - 1 : d->params.size();
             size_t required = 0;
-            for (size_t i = 0; i < d->params.size(); ++i)
+            for (size_t i = 0; i < fixed; ++i)
                 if (i >= d->defaultArgs.size() || !d->defaultArgs[i]) ++required;
-            if (args.size() < required || args.size() > d->params.size()) continue;
+            if (args.size() < required || (!d->variadic && args.size() > d->params.size())) continue;
             int score = 0;
-            for (size_t i = 0; i < args.size() && i < d->params.size(); ++i) {
-                ResolvedType pt = fromTypeRef(d->params[i].first);
+            for (size_t i = 0; i < args.size(); ++i) {
+                const size_t pi = (d->variadic && i >= fixed) ? d->params.size() - 1 : i;
+                if (pi >= d->params.size()) break;
+                ResolvedType pt = fromTypeRef(d->params[pi].first);
                 if (pt.name == args[i].name) score += 8;
                 else if (pt.repr == RuntimeRepr::Any) score += 3;
                 else if (pt.repr == RuntimeRepr::Primitive && args[i].repr == RuntimeRepr::Primitive) score += 2;
@@ -895,8 +971,14 @@ private:
                 if (chosen) {
                     for (const auto &p : chosen->params)
                         out.callParams.push_back(fromTypeRef(p.first));
-                    for (size_t i = 0; i < e->args.size() && i < chosen->params.size(); ++i)
-                        annotateConversion(e->args[i], fromTypeRef(chosen->params[i].first));
+                    out.callVariadic = chosen->variadic;
+                    out.callVariadicFixed = chosen->variadic && !chosen->params.empty()
+                        ? static_cast<int>(chosen->params.size() - 1) : 0;
+                    for (size_t i = 0; i < e->args.size(); ++i) {
+                        if (chosen->variadic && i >= static_cast<size_t>(out.callVariadicFixed)) continue;
+                        if (i < chosen->params.size())
+                            annotateConversion(e->args[i], fromTypeRef(chosen->params[i].first));
+                    }
                 }
                 break;
             }
@@ -917,6 +999,10 @@ private:
                 if (const ClassInfo *ci = findClass(b.name)) {
                     if (const Decl *fd = findField(*ci, m)) {
                         t = fromTypeRef(fd->ret);
+                        if (std::find(fd->modifiers.begin(), fd->modifiers.end(), "heap") !=
+                                fd->modifiers.end() &&
+                            t.repr == RuntimeRepr::GcObject && !isStackClass(t.name))
+                            t = asHeapPtr(t);
                         out.lvalue = true;
                         out.isField = true;
                         out.resolvedField = ci->qname + "::" + m;
@@ -924,8 +1010,10 @@ private:
                         t = fromTypeRef(md->ret);
                         out.resolvedField = ci->qname + "::" + m;
                     }
-                } else if ((b.repr == RuntimeRepr::Array || b.repr == RuntimeRepr::Dict) &&
-                           m == "length") {
+                } else if (b.repr == RuntimeRepr::Dict) {
+                    if (m == "length") t = classify("sizeT");
+                    else t = b.elementName.empty() ? classify("any") : classify(b.elementName);
+                } else if (b.repr == RuntimeRepr::Array && m == "length") {
                     t = classify("sizeT");
                 } else {
                     t = classify("any");
@@ -940,13 +1028,21 @@ private:
                 ResolvedType target = fromTypeRef(e->newType);
                 for (const auto &a : e->args) visitExpr(a);
                 visitExpr(e->arraySize);
+                out.isNew = true;
+                if (isStackClass(e->newType.toString())) {
+                    // Stack classes are materialized as values (`Path(args)`);
+                    // their IR type must not look like an owning heap pointer.
+                    t = target;
+                    t.storage = StorageClass::Stack;
+                    out.callReturn = target;
+                    break;
+                }
                 t = target;
                 t.repr = RuntimeRepr::PtrHandle;
                 t.cppType = "es::Ptr<" + target.cppType + ">";
                 t.owning = true;
                 t.storage = StorageClass::Heap;
                 out.callKind = CallKind::Make;
-                out.isNew = true;
                 out.resolvedCall = "es::make<" + target.cppType + ">";
                 out.callReturn = target;
                 break;
@@ -978,6 +1074,7 @@ private:
             }
             case Expr::NATIVE:
             case Expr::RAW:
+            case Expr::LAMBDA:
                 t = classify("any");
                 out.nativeOpaque = true;
                 break;
@@ -1031,6 +1128,10 @@ private:
                 ResolvedType t = (s->type.empty()) ? initType
                     : fromTypeRef(s->type, storageOfString(s->storage));
                 if (!s->type.empty() && s->initExpr) annotateConversion(s->initExpr, t);
+                const bool heapBinding = s->storage == "heap" ||
+                    (s->initExpr && s->initExpr->kind == Expr::NEW_EXPR);
+                if (heapBinding && t.repr == RuntimeRepr::GcObject && !isStackClass(t.name))
+                    t = asHeapPtr(t);
                 if (!s->name.empty()) scopes_.back()[s->name] = t;
                 out.declaredType = t.name;
                 out.storage = s->storage;
@@ -1121,8 +1222,11 @@ private:
                         if (pos != std::string::npos) currentClass_ = currentClass_.substr(0, pos);
                         currentRet_ = fromTypeRef(d->ret);
                         pushScope();
-                        for (const auto &param : d->params)
+                        for (size_t pi = 0; pi < d->params.size(); ++pi) {
+                            if (d->variadic && pi + 1 == d->params.size()) continue; // C++ pack
+                            const auto &param = d->params[pi];
                             scopes_.back()[param.second] = fromTypeRef(param.first);
+                        }
                         visitStmt(d->body, 0);
                         auto dit = ir_.declByNode.find(d.get());
                         auto sit = ir_.stmtByNode.find(d->body.get());

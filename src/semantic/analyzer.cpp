@@ -55,7 +55,7 @@ bool isBuiltinType(const std::string &t) {
     base = base.substr(0, base.find('<'));
     if (base == "dict" || base == "arr") return true;   // ready-made C++ classes
     return base == "void" || base == "bool" || base == "str" || base == "char" || base == "any"
-        || base == "atom" || base == "sentinel" || base == "noised" || isNumType(base);
+        || base == "auto" || base == "atom" || base == "sentinel" || base == "noised" || isNumType(base);
 }
 
 // ---------------------------------------------------------------------------
@@ -94,6 +94,8 @@ struct Analyzer {
     std::map<std::string, const SymbolInfo*> gByFileLine; // position dedupe
     std::map<std::string, ClassInfo> classes;    // by class name
     std::map<std::string, std::string> typedefs; // alias -> base
+    std::set<std::string> enumTypes;             // enum type names (qualified + simple aliases)
+    std::map<std::string, std::string> enumCanonical; // enum alias -> canonical qualified type
     std::set<std::string> builtins;              // all known type tokens
     bool hasNative = false;                      // project contains C/C++ code
     int nextGcToken = 1;                         // allocation identity generator
@@ -137,18 +139,18 @@ struct Analyzer {
     // Normalize a qualified name so `mod.Class` and `mod::Class` and
     // `mod Sub` (multi-word) all find the same registered class.
     static std::string normName(std::string name) {
-        for (char &c : name) if (c == '.' || c == ' ' || c == '\t') c = ':';
-        // collapse ":::" from replacing "." and " " adjacent separators
+        // Treat '.', spaces and :: as the same qualified-name separator and
+        // collapse any run of separators to a single C++-style `::`.
         std::string out;
-        bool prevColon = false;
+        bool pendingSep = false;
         for (char c : name) {
-            if (c == ':') {
-                if (!prevColon) out += ':';
-                prevColon = true;
-            } else {
-                out += c;
-                prevColon = false;
+            if (c == ':' || c == '.' || c == ' ' || c == '\t') {
+                pendingSep = true;
+                continue;
             }
+            if (pendingSep && !out.empty()) out += "::";
+            pendingSep = false;
+            out += c;
         }
         return out;
     }
@@ -216,7 +218,23 @@ struct Analyzer {
     const ClassInfo *findClass(const std::string &tok) const {
         std::string base = normName(stripGeneric(tok));
         auto it = classes.find(base);
-        return it == classes.end() ? nullptr : &it->second;
+        if (it != classes.end()) return &it->second;
+        // Nested classes can be referenced by their unqualified name from
+        // inside the enclosing class (or when unambiguous).
+        if (base.find("::") == std::string::npos) {
+            const ClassInfo *found = nullptr;
+            for (const auto &kv : classes) {
+                const std::string &k = kv.first;
+                if (k.size() > base.size() + 2 &&
+                    k.compare(k.size() - base.size() - 2, base.size() + 2,
+                              "::" + base) == 0) {
+                    if (found) return nullptr; // ambiguous
+                    found = &kv.second;
+                }
+            }
+            return found;
+        }
+        return nullptr;
     }
     const SymbolInfo *findFieldop(const std::string &type, const std::string &op) const {
         const ClassInfo *ci = findClass(type);
@@ -316,8 +334,13 @@ struct Analyzer {
         if (ci && !ci->templateParams.empty())
             return "generic class '" + ci->name + "' requires template arguments <...>";
         if (isBuiltinType(t)) return {};
-        if (std::find(tparams.begin(), tparams.end(), t) != tparams.end()) return {};
-        if (classes.count(normName(t)) || typedefs.count(normName(t))) return {};
+        for (const auto &tp : tparams) {
+            if (tp == t) return {};
+            if (tp.size() > 3 && tp.compare(tp.size() - 3, 3, "...") == 0 &&
+                tp.substr(0, tp.size() - 3) == t) return {};
+        }
+        if (findClass(t) || enumTypes.count(normName(t)) ||
+            typedefs.count(normName(t))) return {};
         if (t.find('.') != std::string::npos || t.find("::") != std::string::npos) return {};
         // C-style multi-word types (unsigned long, long long, ...)
         {
@@ -353,9 +376,26 @@ struct Analyzer {
             if (!e.empty())
                 error(s.file, s.line, "invalid typedef '" + s.name + "': " + e);
         }
+        auto declaredPack = [](const std::vector<std::string> &tp, const std::string &type) {
+            for (const auto &p : tp) {
+                if (p.size() > 3 && p.compare(p.size() - 3, 3, "...") == 0 &&
+                    p.substr(0, p.size() - 3) == type) return true;
+            }
+            return false;
+        };
         for (const auto &g : globals) {
             if (g.kind == "func") {
                 std::vector<std::string> tp = g.templateParams;
+                if (g.variadic) {
+                    if (g.params.empty()) {
+                        error(g.file, g.line, "variadic parameter is missing a type pack in '" +
+                              g.name + "'");
+                    } else if (!declaredPack(tp, g.params.back())) {
+                        error(g.file, g.line, "variadic parameter type '" + g.params.back() +
+                              "' must be a template type pack such as <Args...> "
+                              "(use `args ...Args`; concrete types like `any` are not allowed)");
+                    }
+                }
                 if (!g.ret.empty()) {
                     std::string e = typeSpecError(g.ret, tp);
                     if (!e.empty())
@@ -387,6 +427,16 @@ struct Analyzer {
                 if (hasModifier(f.modifiers, "synthesized")) continue;
                 std::vector<std::string> tp = ci.templateParams;
                 tp.insert(tp.end(), f.templateParams.begin(), f.templateParams.end());
+                if (f.variadic) {
+                    if (f.params.empty()) {
+                        error(f.file, f.line, "variadic parameter is missing a type pack in '" +
+                              f.name + "'");
+                    } else if (!declaredPack(tp, f.params.back())) {
+                        error(f.file, f.line, "variadic parameter type '" + f.params.back() +
+                              "' must be a template type pack such as <Args...> "
+                              "(use `args ...Args`; concrete types like `any` are not allowed)");
+                    }
+                }
                 if (!f.ret.empty()) {
                     std::string e = typeSpecError(f.ret, tp);
                     if (!e.empty())
@@ -429,7 +479,13 @@ struct Analyzer {
         auto it = typedefs.find(normName(clean));
         if (it != typedefs.end()) return it->second;
         if (isBuiltinType(tok)) return tok;
+        if (enumTypes.count(normName(tok))) {
+            auto eit = enumCanonical.find(normName(tok));
+            return eit == enumCanonical.end() ? normName(tok) : eit->second;
+        }
         if (classes.count(normName(tok))) return normName(tok);
+        // Nested/local class possibly referenced without its full qualifier.
+        if (const ClassInfo *ci = findClass(tok)) return ci->name;
         // generics: Ptr<int> resolves by its base class Ptr
         if (tok.find('<') != std::string::npos && findClass(tok)) return tok;
 
@@ -550,8 +606,11 @@ struct Analyzer {
                         si.ret = canonicalType(m->ret);
                         for (const auto &p : m->params) si.params.push_back(canonicalType(p.first));
                         si.templateParams = m->templateParams;
-                        si.minParams = m->defaultArgs.empty()
-                            ? si.params.size() : requiredParams(m->defaultArgs);
+                        si.variadic = m->variadic;
+                        si.minParams = m->variadic
+                            ? (si.params.empty() ? 0 : si.params.size() - 1)
+                            : (m->defaultArgs.empty()
+                                ? si.params.size() : requiredParams(m->defaultArgs));
                         bool duplicate = false;
                         for (const auto &f : ci.funcs) {
                             if (!native && f.name == si.name && f.params == si.params) {
@@ -588,7 +647,10 @@ struct Analyzer {
                         si.name = m->operatorString;
                         si.ret = canonicalType(m->ret);
                         for (const auto &p : m->params) si.params.push_back(canonicalType(p.first));
-                        si.minParams = requiredParams(m->defaultArgs);
+                        si.variadic = m->variadic;
+                        si.minParams = m->variadic
+                            ? (si.params.empty() ? 0 : si.params.size() - 1)
+                            : requiredParams(m->defaultArgs);
                         auto existing = ci.ops.find(m->operatorString);
                         if (!native && existing != ci.ops.end() && existing->second.params == si.params) {
                             error(file, m->pos,
@@ -621,6 +683,49 @@ struct Analyzer {
                 SymbolInfo s{d->name, key, (d->kind == Decl::CLASS ? "class" : "struct"),
                              file, d->pos.line, false, true, {}, "", true, native};
                 out.symbols.push_back(s);
+                // Nested class/struct/enum declarations inside this class.
+                for (const auto &m : d->members) {
+                    if (!m) continue;
+                    if (m->kind == Decl::CLASS || m->kind == Decl::STRUCT ||
+                        m->kind == Decl::ENUM)
+                        collectDecl(m, file, key, native);
+                }
+                return;
+            }
+            case Decl::ENUM: {
+                const std::string ekey = normName(qname);
+                enumTypes.insert(ekey);
+                if (!d->name.empty()) enumTypes.insert(d->name);
+                enumCanonical[ekey] = ekey;
+                if (!d->name.empty() && !enumCanonical.count(d->name))
+                    enumCanonical[d->name] = ekey;
+                builtins.insert(ekey);
+                if (!d->name.empty()) builtins.insert(d->name);
+                for (size_t i = 0; i < d->enumItems.size(); ++i) {
+                    const std::string &item = d->enumItems[i];
+                    if (item.empty()) continue;
+                    SymbolInfo s;
+                    s.name = ekey + "::" + item;
+                    s.kind = "var";
+                    s.type = ekey;
+                    s.file = file;
+                    s.line = d->pos.line;
+                    s.outer = true;
+                    s.native = native;
+                    s.isStatic = true;
+                    globals.push_back(s);
+                    out.symbols.push_back(s);
+                    if (ekey != d->name) {
+                        SymbolInfo alias = s;
+                        alias.name = d->name + "::" + item;
+                        alias.type = d->name;
+                        globals.push_back(alias);
+                        out.symbols.push_back(alias);
+                    }
+                }
+                SymbolInfo es{d->name, ekey, "enum", file, d->pos.line, false, true,
+                              {}, "", true, native};
+                out.symbols.push_back(es);
                 return;
             }
             case Decl::FUNCTION: {
@@ -634,8 +739,11 @@ struct Analyzer {
                 s.outer = true;
                 s.native = native;
                 s.templateParams = d->templateParams;
-                s.minParams = d->defaultArgs.empty()
-                    ? s.params.size() : requiredParams(d->defaultArgs);
+                s.variadic = d->variadic;
+                s.minParams = d->variadic
+                    ? (s.params.empty() ? 0 : s.params.size() - 1)
+                    : (d->defaultArgs.empty()
+                        ? s.params.size() : requiredParams(d->defaultArgs));
                 applyMods(s, d->modifiers);
                 // one code space: check duplicates against BOTH Ely and native
                 for (const auto &prev : globals) {
@@ -1060,6 +1168,11 @@ struct Analyzer {
             return "";
         }
         if (e.kind == Expr::MEMBER && !e.members.empty() && e.base) {
+            // Qualified enum item / namespace constant: not a runtime object
+            // field, so don't try to type-check its type-name base as a value.
+            const std::string qp = qualifiedPath(e);
+            if (!qp.empty() && (findGlobal(qp) || findGlobal(normName(qp))))
+                return "";
             std::string bt;
             if (e.base->kind == Expr::IDENT) {
                 if (SymbolInfo *bv = scope.find(e.base->text)) bt = bv->type;
@@ -1237,6 +1350,12 @@ struct Analyzer {
         std::vector<std::string> actuals;
         for (const auto &a : args) actuals.push_back(inferExpr(*a, scope, file));
 
+        // Calling a lambda stored in an `auto` local: the C++ backend checks
+        // the real signature, semantic keeps the result open.
+        if (const SymbolInfo *lv = scope.find(rawName)) {
+            if (lv->type == "lambda") return "any";
+        }
+
         // Generic call: `foo<int>(x)` / `Ptr<T>(x)` — split base + template args.
         std::string baseName, dummy;
         std::vector<std::string> targs;
@@ -1333,8 +1452,16 @@ struct Analyzer {
         const SymbolInfo *best = nullptr;
         std::map<std::string, std::string> bestSubst;
         for (const SymbolInfo *c : cands) {
-            if (actuals.size() > c->params.size() || actuals.size() < c->minParams) continue;
-            if (!c->templateParams.empty()) {
+            const size_t fixed = c->variadic && !c->params.empty() ? c->params.size() - 1 : c->params.size();
+            if (actuals.size() < c->minParams || (!c->variadic && actuals.size() > c->params.size())) continue;
+            const bool cHasPack = std::any_of(c->templateParams.begin(), c->templateParams.end(),
+                [](const std::string &p) {
+                    return p.size() > 3 && p.compare(p.size() - 3, 3, "...") == 0;
+                });
+            if (cHasPack) {
+                // C++-style deduction: print("a", 1, true) infers Args...
+                if (genericCall && !targs.empty() && targs.size() != c->templateParams.size()) continue;
+            } else if (!c->templateParams.empty()) {
                 if (!genericCall || targs.size() != c->templateParams.size()) continue;
             } else if (genericCall && !targs.empty()) {
                 // non-template called with template args: not a match
@@ -1343,7 +1470,10 @@ struct Analyzer {
             auto subst = makeSubst(c->templateParams, targs);
             bool ok = true;
             for (size_t i = 0; i < actuals.size(); ++i) {
-                std::string expected = substType(resolveType(c->params[i]), subst);
+                if (c->variadic && i >= fixed) continue; // type pack is unconstrained
+                const size_t pi = i;
+                if (pi >= c->params.size()) { ok = false; break; }
+                std::string expected = substType(resolveType(c->params[pi]), subst);
                 if (expected != "any" && actuals[i] != "any"
                     && !coerce(actuals[i], expected, file, pos.line)) {
                     ok = false;
@@ -1355,7 +1485,13 @@ struct Analyzer {
         if (!best) {
             bool arity = false;
             for (const SymbolInfo *c : cands) {
-                if (actuals.size() > c->params.size() || actuals.size() < c->minParams) { arity = true; break; }
+                const size_t fixed = c->variadic && !c->params.empty() ? c->params.size() - 1 : c->params.size();
+                if (actuals.size() < c->minParams ||
+                    (!c->variadic && actuals.size() > c->params.size())) {
+                    (void)fixed;
+                    arity = true;
+                    break;
+                }
             }
             std::string want = "(" + joinTypes(cands[0]->params) + ")";
             if (cands.size() > 1) want += " (overloads available)";
@@ -1381,6 +1517,7 @@ struct Analyzer {
             case Expr::NULLPTR:   return "any";
             case Expr::NATIVE:    return "any";
             case Expr::RAW:       return "any";
+            case Expr::LAMBDA:    return "lambda";
             case Expr::INTERP_STR: {
                 for (const auto &p : e.parts) if (p) (void)inferExpr(*p, scope, file);
                 return "str";
@@ -1429,6 +1566,8 @@ struct Analyzer {
                 std::string lt = inferExpr(*e.lhs, scope, file);
                 std::string rt = inferExpr(*e.rhs, scope, file);
                 const std::string bop = e.op.empty() ? e.text : e.op;
+                const bool isCmp = (bop == "==" || bop == "!=" || bop == "<" ||
+                                    bop == ">" || bop == "<=" || bop == ">=");
                 // F3OPL fieldop dispatch: LHS class first, then commutative RHS.
                 const SymbolInfo *fop = findFieldop(lt, bop);
                 if (!fop && (bop == "+" || bop == "*" || bop == "==" || bop == "!="))
@@ -1443,12 +1582,22 @@ struct Analyzer {
                     return fop->ret;
                 }
                 if (lt == "rt" && bop == "==") return "bool";
-                if (bop == "+" && (lt == "str" || rt == "str")) {
-                    if ((lt == "str" || lt == "any") && (rt == "str" || rt == "any"))
-                        return "str";
+                if (bop == "+" && (lt == "str" || rt == "str" || lt == "char" || rt == "char")) {
+                    const bool okL = (lt == "str" || lt == "any" || lt == "char");
+                    const bool okR = (rt == "str" || rt == "any" || rt == "char");
+                    if (okL && okR && (lt == "str" || rt == "str")) return "str";
+                    if (lt == "char" && rt == "char") return "int";
                     error(file, e.pos, "operator '+' cannot combine '" + lt + "' and '" +
                           rt + "'");
                     return "str";
+                }
+                if (isCmp) {
+                    const bool compatible = (lt == rt) || (lt == "any") || (rt == "any") ||
+                                            (isNumType(lt) && isNumType(rt));
+                    if (!compatible)
+                        error(file, e.pos, "operator '" + bop + "' cannot compare '" + lt +
+                              "' and '" + rt + "'");
+                    return "bool";
                 }
                 if (isNumType(lt) && isNumType(rt)) {
                     if (lt == "double" || rt == "double") return "double";
@@ -1458,16 +1607,6 @@ struct Analyzer {
                     return "int";
                 }
                 if (lt == "str" && rt == "str" && bop == "+") return "str";
-                const bool isCmp = (bop == "==" || bop == "!=" || bop == "<" ||
-                                    bop == ">" || bop == "<=" || bop == ">=");
-                if (isCmp) {
-                    const bool compatible = (lt == rt) || (lt == "any") || (rt == "any") ||
-                                            (isNumType(lt) && isNumType(rt));
-                    if (!compatible)
-                        error(file, e.pos, "operator '" + bop + "' cannot compare '" + lt +
-                              "' and '" + rt + "'");
-                    return "bool";
-                }
                 if (bop == "&&" || bop == "||") {
                     if (!isBoolConditionType(lt) || !isBoolConditionType(rt))
                         error(file, e.pos, "logical operator '" + bop +
@@ -1477,6 +1616,9 @@ struct Analyzer {
                 if (bop == "+" || bop == "-" || bop == "*" || bop == "/" || bop == "%" ||
                     bop == "^" || bop == "&" || bop == "|" || bop == "<<" ||
                     bop == ">>") {
+                    // `any` is a dynamic tagged value; a lambda call stored in
+                    // `auto` also surfaces as `any` until C++ sees the real type.
+                    if (lt == "any" || rt == "any") return "any";
                     if (!isNumType(lt) || !isNumType(rt)) {
                         error(file, e.pos, "operator '" + bop +
                               "' requires numeric operands (got '" + lt + "' and '" +
@@ -1505,6 +1647,13 @@ struct Analyzer {
                 }
                 // infer operand first
                 std::string ot = e.lhs ? inferExpr(*e.lhs, scope, file) : "any";
+                if ((op == "!" || op == "-" || op == "+" || op == "~") &&
+                    findFieldop(ot, op)) {
+                    const SymbolInfo *fop = findFieldop(ot, op);
+                    if (!fop->params.empty())
+                        error(file, e.pos, "unary fieldop '" + op + "' expects 0 arguments");
+                    return fop->ret;
+                }
                 if (op == "!") {
                     if (!isBoolConditionType(ot))
                         error(file, e.pos, "operator '!' requires a bool/any operand (got '" +
@@ -1544,7 +1693,10 @@ struct Analyzer {
                         }
                         if (field && scope.constMethod)
                             error(file, e.pos, "cannot modify field '" + tname + "' in a const method");
-                        if (!coerce(vt, ttype, file, e.pos.line)) {
+                        const std::string aop = e.op.empty() ? e.text : e.op;
+                        const bool strConcatAssign = aop == "+=" && ttype == "str" &&
+                            (vt == "char" || vt == "str" || vt == "std::string" || vt == "any");
+                        if (!coerce(vt, ttype, file, e.pos.line) && !strConcatAssign) {
                             error(file, e.pos, "cannot assign '" + vt + "' to '" + tname +
                                   "' of type '" + ttype + "'");
                         }
@@ -1707,19 +1859,42 @@ struct Analyzer {
                         const bool mgeneric = splitGeneric(mnameFull, mb, mtargs);
                         if (mgeneric) mname = mb; else mname = mnameFull;
                         if (const ClassInfo *ci = findClass(baseType)) {
-                            const SymbolInfo *m = findInClass(ci, mname);
+                            std::vector<std::string> actuals;
+                            for (const auto &a : e.args) actuals.push_back(inferExpr(*a, scope, file));
+                            const SymbolInfo *m = nullptr;
+                            // Pick an overload by arity and exact parameter types
+                            // before falling back to the first arity-compatible one.
+                            for (const auto &cand : ci->funcs) {
+                                if (cand.name != mname) continue;
+                                if (actuals.size() < cand.minParams ||
+                                    (!cand.variadic && actuals.size() > cand.params.size()))
+                                    continue;
+                                bool exact = true;
+                                for (size_t ai = 0; ai < actuals.size() && ai < cand.params.size(); ++ai) {
+                                    if (actuals[ai] != "any" && cand.params[ai] != "any" &&
+                                        actuals[ai] != resolveType(cand.params[ai])) {
+                                        exact = false;
+                                        break;
+                                    }
+                                }
+                                if (exact) { m = &cand; break; }
+                                if (!m) m = &cand;
+                            }
+                            if (!m) m = findInClass(ci, mname);
                             if (m && m->kind == "func") {
-                                if (!m->templateParams.empty() && !mgeneric) {
+                                const bool mHasPack = std::any_of(m->templateParams.begin(), m->templateParams.end(),
+                                    [](const std::string &p) {
+                                        return p.size() > 3 && p.compare(p.size() - 3, 3, "...") == 0;
+                                    });
+                                if (!mHasPack && !m->templateParams.empty() && !mgeneric) {
                                     error(file, e.pos, "generic method '" + baseType + "." + m->name +
                                           "' expects template arguments <...>");
-                                } else if (mgeneric && m->templateParams.size() != mtargs.size()) {
+                                } else if (!mHasPack && mgeneric && m->templateParams.size() != mtargs.size()) {
                                     error(file, e.pos, "generic method '" + baseType + "." + m->name +
                                           "' expects " + std::to_string(m->templateParams.size()) +
                                           " type argument(s), got " + std::to_string(mtargs.size()));
                                 }
                                 // member call: check args (arity AND types)
-                                std::vector<std::string> actuals;
-                                for (const auto &a : e.args) actuals.push_back(inferExpr(*a, scope, file));
                                 std::string gbase; std::vector<std::string> gargs;
                                 splitGeneric(baseType, gbase, gargs);
                                 auto subst = makeSubst(ci->templateParams, gargs);
@@ -1727,16 +1902,23 @@ struct Analyzer {
                                     auto msubst = makeSubst(m->templateParams, mtargs);
                                     for (const auto &kv : msubst) subst[kv.first] = kv.second;
                                 }
-                                if (actuals.size() > m->params.size() || actuals.size() < m->minParams) {
+                                const size_t mfixed = m->variadic && !m->params.empty()
+                                    ? m->params.size() - 1 : m->params.size();
+                                if (actuals.size() < m->minParams ||
+                                    (!m->variadic && actuals.size() > m->params.size())) {
                                     error(file, e.pos, "call to '" + baseType + "." + mnameFull +
                                           "('" + joinTypes(m->params) + ")' with " +
                                           std::to_string(actuals.size()) + " args");
                                 } else {
                                     for (size_t i = 0; i < actuals.size(); ++i) {
-                                        std::string expected = substType(resolveType(m->params[i]), subst);
-                                        if (!coerce(actuals[i], expected, file, e.pos.line)) {
+                                        if (m->variadic && i >= mfixed) continue; // pack
+                                        const size_t pi = i;
+                                        if (pi >= m->params.size()) break;
+                                        std::string expected = substType(resolveType(m->params[pi]), subst);
+                                        if (expected != "any" && actuals[i] != "any" &&
+                                            !coerce(actuals[i], expected, file, e.pos.line)) {
                                             error(file, e.pos, "cannot pass '" + actuals[i] +
-                                                  "' as '" + m->params[i] + "' to '" + baseType + "." + m->name + "'");
+                                                  "' as '" + m->params[pi] + "' to '" + baseType + "." + m->name + "'");
                                         }
                                     }
                                 }
@@ -1760,6 +1942,12 @@ struct Analyzer {
             case Expr::INDEX: {
                 std::string bt = inferExpr(*e.base, scope, file);
                 std::string it = e.index ? inferExpr(*e.index, scope, file) : "any";
+                if (bt == "str" || bt == "std::string") {
+                    if (it != "any" && !isIntegerType(resolveType(it))) {
+                        error(file, e.pos, "string index must be an integer (got '" + it + "')");
+                    }
+                    return "char";
+                }
                 const std::string dictVal = dictValueType(bt);
                 if (!dictVal.empty()) {
                     if (it != "str" && it != "any" && resolveType(it) != "str") {
@@ -1773,6 +1961,14 @@ struct Analyzer {
                         error(file, e.pos, "array index must be an integer (got '" + it + "')");
                     }
                     return arrElem.empty() ? "any" : arrElem;
+                }
+                if (const SymbolInfo *fop = findFieldop(bt, "[]")) {
+                    if (fop->params.size() != 1) {
+                        error(file, e.pos, "fieldop '[]' expects 1 index argument");
+                    } else if (!coerce(it, resolveType(fop->params[0]), file, e.pos.line)) {
+                        error(file, e.pos, "fieldop '[]' cannot accept index of type '" + it + "'");
+                    }
+                    return fop->ret;
                 }
                 if (bt != "any") {
                     error(file, e.pos, "value of type '" + bt + "' cannot be indexed");
@@ -1794,6 +1990,10 @@ struct Analyzer {
                 noteDictAccess(e, scope);
                 if (!e.members.empty()) {
                     const std::string &mname = e.members.front();
+                    if (isDictType(baseType)) {
+                        const std::string vt = dictValueType(baseType);
+                        return vt.empty() ? "any" : vt;
+                    }
                     if (const ClassInfo *ci = findClass(baseType)) {
                         if (const SymbolInfo *fm = findInClass(ci, mname)) {
                             std::string gbase; std::vector<std::string> gargs;
@@ -1836,6 +2036,10 @@ struct Analyzer {
                 analyzeStmts(s.body, scope, file);
                 scope.pop();
                 return;
+            case Stmt::DECL:
+                // Local class/struct/enum declarations were collected in
+                // phase 1; method bodies are analyzed by collectBodiesInStmt.
+                return;
             case Stmt::EXPR_STMT:
                 analyzeExpr(*s.expr, scope, file);
                 return;
@@ -1853,6 +2057,7 @@ struct Analyzer {
                 std::string t = canonicalType(s.type);
                 // explicit typing: type must be known
                 std::string resolved = resolveType(t);
+                const bool autoType = (t == "auto");
                 bool isCppType = hasNative && (t.find("::") != std::string::npos || t.find(".") != std::string::npos);
                 if (!isCppType) {
                     std::string te = typeSpecError(t, scope.templateParams);
@@ -1870,8 +2075,9 @@ struct Analyzer {
                     } else {
                         it = inferExpr(*s.initExpr, scope, file);
                     }
+                    if (autoType) resolved = it;
                     // Skip type check for C++ types (we don't know their structure)
-                    if (!isCppType && !coerce(it, resolved, file, s.pos.line)) {
+                    if (!autoType && !isCppType && !coerce(it, resolved, file, s.pos.line)) {
                         error(file, s.pos, "cannot initialize '" + s.name + "' of type '" +
                               resolved + "' with value of type '" + it + "'");
                     }
@@ -2122,6 +2328,7 @@ struct Analyzer {
         }
         // params
         for (size_t i = 0; i < d->params.size(); ++i) {
+            if (d->variadic && i + 1 == d->params.size()) continue; // C++ template pack
             const auto &p = d->params[i];
             std::string pt = p.first.empty() ? "any" : canonicalType(p.first);
             if (!p.second.empty() &&
@@ -2196,10 +2403,53 @@ struct Analyzer {
                 for (const auto &p : d->params) fallback.params.push_back(canonicalType(p.first));
                 analyzeFunction(fallback, d, file, className);
             }
+            collectBodiesInStmt(d->body, file);
         }
-        const std::string innerClass = (d->kind == Decl::CLASS || d->kind == Decl::STRUCT) ? d->name : className;
+        const std::string innerClass = (d->kind == Decl::CLASS || d->kind == Decl::STRUCT)
+            ? (className.empty() ? d->name : className + "::" + d->name)
+            : className;
         for (const auto &m : d->members) collectBodies(m, file, innerClass);
         for (const auto &m : d->nested) collectBodies(m, file, className);
+    }
+
+    void collectLocalDeclsFromStmt(const StmtPtr &s, const std::string &file) {
+        if (!s) return;
+        if (s->kind == Stmt::DECL && s->decl) {
+            collectDecl(s->decl, file);
+            collectLocalDeclsFromDecl(s->decl, file);
+            return;
+        }
+        for (const auto &b : s->body) collectLocalDeclsFromStmt(b, file);
+        collectLocalDeclsFromStmt(s->thenBranch, file);
+        collectLocalDeclsFromStmt(s->elseBranch, file);
+        collectLocalDeclsFromStmt(s->init, file);
+        collectLocalDeclsFromStmt(s->incr, file);
+    }
+
+    void collectLocalDeclsFromDecl(const std::shared_ptr<Decl> &d, const std::string &file) {
+        if (!d) return;
+        if (d->kind == Decl::FUNCTION && d->body)
+            collectLocalDeclsFromStmt(d->body, file);
+        for (const auto &m : d->members) {
+            if (m && (m->kind == Decl::FUNCTION || m->kind == Decl::CLASS ||
+                      m->kind == Decl::STRUCT))
+                collectLocalDeclsFromDecl(m, file);
+        }
+        for (const auto &m : d->nested) collectLocalDeclsFromDecl(m, file);
+    }
+
+    void collectBodiesInStmt(const StmtPtr &s, const std::string &file) {
+        if (!s) return;
+        if (s->kind == Stmt::DECL && s->decl) {
+            if (s->decl->kind == Decl::CLASS || s->decl->kind == Decl::STRUCT)
+                collectBodies(s->decl, file);
+            return;
+        }
+        for (const auto &b : s->body) collectBodiesInStmt(b, file);
+        collectBodiesInStmt(s->thenBranch, file);
+        collectBodiesInStmt(s->elseBranch, file);
+        collectBodiesInStmt(s->init, file);
+        collectBodiesInStmt(s->incr, file);
     }
 };
 
@@ -2225,6 +2475,12 @@ AnalysisResult analyzeEly(
     for (const auto &p : elyPrograms) {
         if (!p) continue;
         for (const auto &d : p->decls) A.collectDecl(d, p->fileName);
+    }
+    // Local class/struct/enum declarations inside function/method bodies are
+    // part of the type universe too; collect them before inheritance/checks.
+    for (const auto &p : elyPrograms) {
+        if (!p) continue;
+        for (const auto &d : p->decls) A.collectLocalDeclsFromDecl(d, p->fileName);
     }
 
     // Phase 1.5: build flattened inheritance vectors (parent first).
